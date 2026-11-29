@@ -84,10 +84,54 @@ pipeline {
             }
         }
 
+        stage('CDK Install Dependencies') {
+            steps {
+                echo "=========================================================="
+                echo " Stage 7: Installing AWS CDK Dependencies (Offline CI)"
+                echo "=========================================================="
+                dir('infrastructure/cdk') {
+                    sh 'npm ci'
+                }
+            }
+        }
+
+        stage('CDK TypeScript Compilation') {
+            steps {
+                echo "=========================================================="
+                echo " Stage 8: Compiling AWS CDK TypeScript Stacks"
+                echo "=========================================================="
+                dir('infrastructure/cdk') {
+                    sh 'npm run build'
+                }
+            }
+        }
+
+        stage('CDK Synthesis Validation') {
+            steps {
+                echo "=========================================================="
+                echo " Stage 9: Synthesizing CloudFormation Templates (cdk synth)"
+                echo "=========================================================="
+                dir('infrastructure/cdk') {
+                    sh 'npx cdk synth --quiet'
+                }
+            }
+        }
+
+        stage('CDK Unit Tests') {
+            steps {
+                echo "=========================================================="
+                echo " Stage 10: Executing AWS CDK Infrastructure Unit Tests"
+                echo "=========================================================="
+                dir('infrastructure/cdk') {
+                    sh 'npm test'
+                }
+            }
+        }
+
         stage('Container Smoke & Health Test') {
             steps {
                 echo "=========================================================="
-                echo " Stage 7: Testing Docker Container & Healthcheck Probe"
+                echo " Stage 11: Testing Docker Container & Healthcheck Probe"
                 echo "=========================================================="
                 sh """
                     docker run -d --name ${APP_NAME}-smoke-test -p 5098:5000 ${IMAGE_NAME}:${BUILD_NUMBER}
@@ -102,7 +146,7 @@ pipeline {
         stage('Deploy Application') {
             steps {
                 echo "=========================================================="
-                echo " Stage 8: Deploying with Docker Compose"
+                echo " Stage 12: Deploying Locally with Docker Compose (No AWS Deploy)"
                 echo "=========================================================="
                 sh """
                     docker compose down || true
