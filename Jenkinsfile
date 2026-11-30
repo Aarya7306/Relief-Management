@@ -1,9 +1,41 @@
 pipeline {
     agent any
 
+    parameters {
+        string(
+            name: 'DOCKER_IMAGE',
+            defaultValue: 'riyashah3006/relief-management',
+            description: 'Container image repository (override with your own Docker Hub repo before enabling push)'
+        )
+        booleanParam(
+            name: 'PUBLISH_DOCKER_IMAGE',
+            defaultValue: false,
+            description: 'Push built Docker image to Docker Hub using Jenkins credential dockerhub-credentials (disabled by default)'
+        )
+        booleanParam(
+            name: 'DEPLOY_TO_AWS_EC2',
+            defaultValue: false,
+            description: 'Deploy container to AWS EC2 via Systems Manager (disabled by default; also requires manual approval)'
+        )
+        string(
+            name: 'EC2_INSTANCE_ID',
+            defaultValue: '',
+            description: 'Target EC2 instance ID from VanguardOpsComputeStack output Ec2InstanceId'
+        )
+        string(
+            name: 'AWS_REGION',
+            defaultValue: 'us-east-1',
+            description: 'AWS region for SSM deployment'
+        )
+        string(
+            name: 'JWT_SECRET_SSM_PARAM',
+            defaultValue: '/vanguard-ops/prod/jwt-secret',
+            description: 'SSM Parameter Store SecureString name holding production JWT_SECRET for EC2'
+        )
+    }
+
     environment {
         APP_NAME = 'vanguard-ops'
-        IMAGE_NAME = 'riyashah3006/relief-management'
         PORT = '5000'
         DATA_DIR = './server/data'
     }
@@ -12,6 +44,7 @@ pipeline {
         timeout(time: 20, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '10'))
         ansiColor('xterm')
+        disableConcurrentBuilds()
     }
 
     stages {
@@ -22,6 +55,10 @@ pipeline {
                 echo "=========================================================="
                 checkout scm
                 sh 'git log -1 --pretty=format:"Commit: %h - %s by %an (%cr)"'
+                script {
+                    env.GIT_SHORT_SHA = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}"
+                }
             }
         }
 
@@ -79,7 +116,10 @@ pipeline {
                 echo " Stage 6: Building Multi-Stage Docker Image"
                 echo "=========================================================="
                 sh """
-                    docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} -t ${IMAGE_NAME}:latest .
+                    docker build \
+                      -t ${params.DOCKER_IMAGE}:${env.IMAGE_TAG} \
+                      -t ${params.DOCKER_IMAGE}:${BUILD_NUMBER} \
+                      -t ${params.DOCKER_IMAGE}:latest .
                 """
             }
         }
@@ -133,26 +173,198 @@ pipeline {
                 echo "=========================================================="
                 echo " Stage 11: Testing Docker Container & Healthcheck Probe"
                 echo "=========================================================="
-                sh """
-                    docker run -d --name ${APP_NAME}-smoke-test -p 5098:5000 ${IMAGE_NAME}:${BUILD_NUMBER}
-                    sleep 5
-                    curl -f http://localhost:5098/api/health || curl -f http://127.0.0.1:5098/api/health
-                    docker stop ${APP_NAME}-smoke-test
-                    docker rm ${APP_NAME}-smoke-test
-                """
+                withCredentials([string(credentialsId: 'vanguard-ops-jwt-secret', variable: 'JWT_SECRET')]) {
+                    sh """
+                        docker rm -f ${APP_NAME}-smoke-test 2>/dev/null || true
+                        docker run -d --name ${APP_NAME}-smoke-test -e JWT_SECRET -p 5098:5000 ${params.DOCKER_IMAGE}:${env.IMAGE_TAG}
+                        sleep 5
+                        curl -fsS http://localhost:5098/api/health || curl -fsS http://127.0.0.1:5098/api/health
+                        docker stop ${APP_NAME}-smoke-test
+                        docker rm ${APP_NAME}-smoke-test
+                    """
+                }
             }
         }
 
-        stage('Deploy Application') {
+        stage('Deploy Application (Local Compose)') {
             steps {
                 echo "=========================================================="
                 echo " Stage 12: Deploying Locally with Docker Compose (No AWS Deploy)"
                 echo "=========================================================="
-                sh """
-                    docker compose down || true
-                    docker compose up -d
-                    echo "Application deployed successfully at http://localhost:5000"
-                """
+                withCredentials([string(credentialsId: 'vanguard-ops-jwt-secret', variable: 'JWT_SECRET')]) {
+                    sh """
+                        docker compose down || true
+                        docker compose up -d --build
+                        sleep 5
+                        curl -fsS http://localhost:5000/api/health || curl -fsS http://127.0.0.1:5000/api/health
+                        echo "Application deployed locally at http://localhost:5000"
+                    """
+                }
+            }
+        }
+
+        stage('Push Docker Image to Registry (Optional)') {
+            when {
+                expression { return params.PUBLISH_DOCKER_IMAGE == true }
+            }
+            steps {
+                echo "=========================================================="
+                echo " Stage 13: Pushing Docker Image via Jenkins Credentials"
+                echo "=========================================================="
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-credentials',
+                    usernameVariable: 'DOCKERHUB_USER',
+                    passwordVariable: 'DOCKERHUB_PASS'
+                )]) {
+                    withEnv([
+                        "DOCKER_IMAGE=${params.DOCKER_IMAGE}",
+                        "IMAGE_TAG=${env.IMAGE_TAG}",
+                    ]) {
+                        sh '''
+                            set -euo pipefail
+                            set +x
+                            printf '%s' "$DOCKERHUB_PASS" | docker login --username "$DOCKERHUB_USER" --password-stdin
+                            trap 'docker logout || true' EXIT
+                            docker push "${DOCKER_IMAGE}:${IMAGE_TAG}"
+                            docker push "${DOCKER_IMAGE}:${BUILD_NUMBER}"
+                            docker push "${DOCKER_IMAGE}:latest"
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to AWS EC2 (SSM - Manual Approval)') {
+            when {
+                expression { return params.DEPLOY_TO_AWS_EC2 == true }
+            }
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            input {
+                message 'Approve production deployment to AWS EC2 via Systems Manager?'
+                ok 'Deploy to EC2'
+            }
+            steps {
+                echo "=========================================================="
+                echo " Stage 14: Deploying Container to AWS EC2 via AWS SSM"
+                echo "=========================================================="
+                script {
+                    if (!params.EC2_INSTANCE_ID?.trim()) {
+                        error('EC2_INSTANCE_ID parameter is required when DEPLOY_TO_AWS_EC2 is enabled.')
+                    }
+                    if (!params.JWT_SECRET_SSM_PARAM?.trim()) {
+                        error('JWT_SECRET_SSM_PARAM parameter is required when DEPLOY_TO_AWS_EC2 is enabled.')
+                    }
+                }
+                withEnv([
+                    "TARGET_IMAGE=${params.DOCKER_IMAGE}:${env.IMAGE_TAG}",
+                    "AWS_REGION=${params.AWS_REGION}",
+                    "EC2_INSTANCE_ID=${params.EC2_INSTANCE_ID}",
+                    "JWT_SECRET_SSM_PARAM=${params.JWT_SECRET_SSM_PARAM}",
+                    "IMAGE_TAG=${env.IMAGE_TAG}",
+                ]) {
+                    sh '''
+                        set -euo pipefail
+                        set +x
+                        aws --version >/dev/null
+
+                        if ! command -v jq >/dev/null 2>&1; then
+                          echo "ERROR: jq is required on the Jenkins agent to safely build SSM parameters."
+                          exit 1
+                        fi
+
+                        REMOTE_COMMANDS=$(cat <<EOF
+set -euo pipefail
+set +x
+umask 077
+
+TARGET_IMAGE="${TARGET_IMAGE}"
+CONTAINER_NAME="vanguard-ops"
+
+# Fetch JWT_SECRET directly on EC2 from SSM Parameter Store SecureString (never logged or passed in SSM command text)
+JWT_VAL=\$(aws ssm get-parameter --region "${AWS_REGION}" --name "${JWT_SECRET_SSM_PARAM}" --with-decryption --query 'Parameter.Value' --output text)
+if [ -z "\$JWT_VAL" ]; then
+  echo "ERROR: Empty JWT_SECRET returned from SSM parameter ${JWT_SECRET_SSM_PARAM}"
+  exit 1
+fi
+
+printf 'JWT_SECRET=%s\\n' "\$JWT_VAL" > /opt/vanguard-ops/app.env
+chmod 600 /opt/vanguard-ops/app.env
+unset JWT_VAL
+
+docker pull "\$TARGET_IMAGE"
+docker stop "\$CONTAINER_NAME" >/dev/null 2>&1 || true
+docker rm "\$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+docker run -d \\
+  --name "\$CONTAINER_NAME" \\
+  --restart unless-stopped \\
+  -p 127.0.0.1:5000:5000 \\
+  --env-file /opt/vanguard-ops/aws-runtime.env \\
+  --env-file /opt/vanguard-ops/app.env \\
+  -v vanguard_relief_data:/app/data \\
+  --read-only \\
+  --tmpfs /tmp \\
+  --security-opt no-new-privileges:true \\
+  --cap-drop ALL \\
+  "\$TARGET_IMAGE"
+
+for i in \$(seq 1 12); do
+  if curl -fsS http://127.0.0.1:5000/api/health >/dev/null && curl -fsS http://127.0.0.1/api/health >/dev/null; then
+    echo "EC2 health check passed via both 127.0.0.1:5000 and Nginx port 80."
+    exit 0
+  fi
+  sleep 5
+done
+
+echo "ERROR: EC2 health check failed after 60s."
+docker logs --tail 30 "\$CONTAINER_NAME" || true
+exit 1
+EOF
+)
+
+                        PARAMS_JSON=$(jq -nc --arg cmd "$REMOTE_COMMANDS" '{commands: [$cmd]}')
+                        COMMAND_ID=$(aws ssm send-command \
+                          --region "${AWS_REGION}" \
+                          --instance-ids "${EC2_INSTANCE_ID}" \
+                          --document-name "AWS-RunShellScript" \
+                          --comment "Vanguard Ops deploy ${IMAGE_TAG}" \
+                          --parameters "$PARAMS_JSON" \
+                          --query 'Command.CommandId' \
+                          --output text)
+
+                        echo "Sent SSM command: ${COMMAND_ID}"
+                        aws ssm wait command-executed \
+                          --region "${AWS_REGION}" \
+                          --command-id "${COMMAND_ID}" \
+                          --instance-id "${EC2_INSTANCE_ID}" || true
+
+                        STATUS=$(aws ssm get-command-invocation \
+                          --region "${AWS_REGION}" \
+                          --command-id "${COMMAND_ID}" \
+                          --instance-id "${EC2_INSTANCE_ID}" \
+                          --query 'Status' \
+                          --output text)
+
+                        aws ssm get-command-invocation \
+                          --region "${AWS_REGION}" \
+                          --command-id "${COMMAND_ID}" \
+                          --instance-id "${EC2_INSTANCE_ID}" \
+                          --query 'StandardOutputContent' \
+                          --output text
+
+                        if [ "$STATUS" != "Success" ]; then
+                          aws ssm get-command-invocation \
+                            --region "${AWS_REGION}" \
+                            --command-id "${COMMAND_ID}" \
+                            --instance-id "${EC2_INSTANCE_ID}" \
+                            --query 'StandardErrorContent' \
+                            --output text >&2
+                          exit 1
+                        fi
+                    '''
+                }
             }
         }
     }

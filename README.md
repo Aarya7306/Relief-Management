@@ -94,14 +94,19 @@ and reference it from the Deployment.
 
 ### Continuous Integration with Jenkins
 
-The root `Jenkinsfile` installs locked dependencies, runs the API smoke test,
-builds the Vite frontend, and builds the container. On the `main` branch it
-publishes both `latest` and the commit-SHA tag to GHCR. Configure a
-Docker-capable Jenkins agent with Node.js 22, Docker, and Pipeline support; add
-a Jenkins username/password credential named `ghcr-credentials` with permission
-to publish the package. Configure the GitHub repository webhook or poll SCM to
-trigger branch builds. Runtime `JWT_SECRET` is supplied by Compose/Kubernetes,
-not embedded in the image.
+The root [Jenkinsfile](Jenkinsfile) runs the full local CI pipeline (Stages 1–12): dependency install (`npm ci`), backend unit/API tests, Vite frontend build, multi-stage Docker build (tagged with `${BUILD_NUMBER}-${GIT_SHORT_SHA}`, `${BUILD_NUMBER}`, and `latest`), offline AWS CDK validation (`npm ci`, `tsc --noEmit`, `cdk synth --quiet`, `npm test`), container smoke test, and local Docker Compose deployment with `/api/health` verification. [Jenkinsfile.windows](Jenkinsfile.windows) provides the Windows local pipeline equivalent.
+
+Two optional gated stages in `Jenkinsfile` are **disabled by default** (`PUBLISH_DOCKER_IMAGE=false`, `DEPLOY_TO_AWS_EC2=false`):
+- **Stage 13 (`Push Docker Image to Registry (Optional)`)**: Uses Jenkins `Username with password` credential `dockerhub-credentials` (`docker login --password-stdin`). Override the `DOCKER_IMAGE` parameter with your own Docker Hub repository before enabling.
+- **Stage 14 (`Deploy to AWS EC2 (SSM - Manual Approval)`)**: Requires `DEPLOY_TO_AWS_EC2=true` **and** interactive Jenkins `input` approval. Deploys to `EC2_INSTANCE_ID` via AWS Systems Manager (`AWS-RunShellScript`), reads `JWT_SECRET` on EC2 from SSM Parameter Store (`JWT_SECRET_SSM_PARAM`, `SecureString`), restarts container `vanguard-ops` bound to `127.0.0.1:5000`, and verifies `/api/health`.
+
+#### Required Jenkins Credentials & Parameters
+| Item | Type | Purpose |
+|---|---|---|
+| `vanguard-ops-jwt-secret` | Jenkins Credential (`Secret text`) | Required for local Smoke Test & Docker Compose stages (never echoed to console). |
+| `dockerhub-credentials` | Jenkins Credential (`Username with password`) | Optional; required only when `PUBLISH_DOCKER_IMAGE=true`. |
+| AWS IAM Role / OIDC on Jenkins Agent | IAM Role (no static keys) | Optional; required only when `DEPLOY_TO_AWS_EC2=true` (`ssm:SendCommand`, `ssm:GetCommandInvocation`). |
+| `JWT_SECRET_SSM_PARAM` | AWS SSM Parameter (`SecureString`) | Optional; read by EC2 during Stage 14 (requires `ssm:GetParameter` on that ARN in EC2 role when enabled). |
 
 ### Agile Testing in Jira
 

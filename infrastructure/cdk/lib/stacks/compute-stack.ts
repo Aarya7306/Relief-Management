@@ -42,9 +42,29 @@ export class VanguardComputeStack extends cdk.Stack {
       description: 'EC2 instance ID hosting the Vanguard Ops Docker container',
     });
 
+    new cdk.CfnOutput(this, 'Ec2PublicIp', {
+      value: this.instance.instancePublicIp,
+      description: 'Public IPv4 address of the Vanguard Ops EC2 host',
+    });
+
+    new cdk.CfnOutput(this, 'Ec2PublicDns', {
+      value: this.instance.instancePublicDnsName,
+      description: 'Public DNS name of the Vanguard Ops EC2 host',
+    });
+
     new cdk.CfnOutput(this, 'AppLogGroupName', {
       value: this.appLogGroup.logGroupName,
       description: 'CloudWatch log group for Vanguard Ops application logs',
+    });
+
+    new cdk.CfnOutput(this, 'VpcId', {
+      value: this.vpc.vpcId,
+      description: 'VPC ID for Vanguard Ops compute resources',
+    });
+
+    new cdk.CfnOutput(this, 'SecurityGroupId', {
+      value: this.securityGroup.securityGroupId,
+      description: 'Security group ID protecting the Vanguard Ops EC2 host',
     });
   }
 }
