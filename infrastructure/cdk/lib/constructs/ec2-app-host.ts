@@ -1,3 +1,5 @@
+
+
 import * as cdk from 'aws-cdk-lib';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
@@ -6,18 +8,19 @@ import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
 
 export interface Ec2AppHostConstructProps {
-  /** S3 bucket permitted for SQLite backup uploads under the `backups/` prefix. */
+  /** S3 bucket permitted for SQLite backup uploads under the backups/ prefix. */
   readonly backupBucket: s3.IBucket;
+
   /** EC2 instance type (defaults to t3.micro). */
   readonly instanceType?: ec2.InstanceType;
-  /** Optional CIDR block allowed to connect over SSH; omitted by default in favor of SSM Session Manager. */
+
+  /** Optional CIDR block allowed to connect over SSH. */
   readonly allowedSshCidr?: string;
 }
 
 /**
- * Provisions a lookup-free VPC, security group, CloudWatch application log group,
- * least-privilege EC2 IAM role, and an Amazon Linux 2023 Docker host for the
- * containerized Vanguard Ops application.
+ * Creates the VPC, security group, CloudWatch log group,
+ * IAM role and Amazon Linux 2023 EC2 Docker host.
  */
 export class Ec2AppHostConstruct extends Construct {
   public readonly vpc: ec2.Vpc;
@@ -29,8 +32,7 @@ export class Ec2AppHostConstruct extends Construct {
   constructor(scope: Construct, id: string, props: Ec2AppHostConstructProps) {
     super(scope, id);
 
-    // Explicitly defined public-only VPC avoids NAT Gateway cost and requires no
-    // AWS account lookups during offline `cdk synth`.
+    // VPC configuration: public subnets, no NAT Gateway.
     this.vpc = new ec2.Vpc(this, 'VanguardVpc', {
       ipAddresses: ec2.IpAddresses.cidr('10.40.0.0/16'),
       maxAzs: 2,
@@ -44,23 +46,24 @@ export class Ec2AppHostConstruct extends Construct {
       ],
     });
 
+    // EC2 Security Group.
     this.securityGroup = new ec2.SecurityGroup(this, 'AppSecurityGroup', {
       vpc: this.vpc,
       description: 'Security group for Vanguard Ops Docker host on EC2',
       allowAllOutbound: true,
     });
 
+    // Public HTTP access.
     this.securityGroup.addIngressRule(
       ec2.Peer.anyIpv4(),
       ec2.Port.tcp(80),
-      'Allow HTTP traffic to reverse proxy / web tier',
-    );
-    this.securityGroup.addIngressRule(
-      ec2.Peer.anyIpv4(),
-      ec2.Port.tcp(5000),
-      'Allow direct HTTP traffic to Vanguard Ops container port 5000',
+      'Allow public HTTP traffic to Vanguard Ops',
     );
 
+    // Port 5000 is intentionally NOT exposed publicly.
+    // The application will use an internal container port mapping.
+
+    // SSH is disabled by default; allow only an explicitly supplied CIDR.
     if (props.allowedSshCidr) {
       this.securityGroup.addIngressRule(
         ec2.Peer.ipv4(props.allowedSshCidr),
@@ -69,27 +72,41 @@ export class Ec2AppHostConstruct extends Construct {
       );
     }
 
+    // CloudWatch application log group.
     this.appLogGroup = new logs.LogGroup(this, 'AppLogGroup', {
       logGroupName: '/vanguard-ops/application',
       retention: logs.RetentionDays.ONE_MONTH,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
+    // EC2 IAM role.
     this.instanceRole = new iam.Role(this, 'Ec2InstanceRole', {
       assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
       description: 'Least-privilege IAM role for Vanguard Ops EC2 application host',
       managedPolicies: [
-        // Enables shell/session access via AWS Systems Manager without opening port 22.
-        iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore'),
+        iam.ManagedPolicy.fromAwsManagedPolicyName(
+          'AmazonSSMManagedInstanceCore',
+        ),
       ],
     });
 
-    // Least-privilege grants via CDK grant methods (no hardcoded ARNs).
-    props.backupBucket.grantPut(this.instanceRole, 'backups/*');
-    this.appLogGroup.grantWrite(this.instanceRole);
+    // S3 backup upload permission.
+    props.backupBucket.grantPut(
+      this.instanceRole,
+      'backups/*',
+    );
 
-    // CloudWatch PutMetricData requires Resource: "*" in IAM; constrained strictly to
-    // the VanguardOps/Application namespace via an IAM condition key.
+    // CloudWatch log publishing permission (scoped strictly to AppLogGroup).
+    this.appLogGroup.grantWrite(this.instanceRole);
+    this.instanceRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DescribeAppLogStreams',
+        actions: ['logs:DescribeLogStreams'],
+        resources: [this.appLogGroup.logGroupArn],
+      }),
+    );
+
+    // Custom CloudWatch metrics permission.
     this.instanceRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'PublishVanguardOpsCustomMetrics',
@@ -103,15 +120,78 @@ export class Ec2AppHostConstruct extends Construct {
       }),
     );
 
+    // EC2 User Data configuration.
     const userData = ec2.UserData.forLinux();
+
     userData.addCommands(
       'set -euo pipefail',
+
+      // Install required packages (Docker, CloudWatch Agent, AWS CLI, Cron, Nginx reverse proxy).
       'dnf update -y',
-      'dnf install -y docker amazon-cloudwatch-agent awscli',
+      'dnf install -y docker amazon-cloudwatch-agent awscli cronie nginx',
+
+      // Configure bounded JSON logging so container logs work with both `docker logs` and CloudWatch Agent.
+      'mkdir -p /etc/docker',
+      `cat <<'EOF' > /etc/docker/daemon.json`,
+      '{',
+      '  "log-driver": "json-file",',
+      '  "log-opts": {',
+      '    "max-size": "10m",',
+      '    "max-file": "3"',
+      '  }',
+      '}',
+      'EOF',
+
+      // Start Docker and Cron services.
       'systemctl enable --now docker',
+      'systemctl enable --now crond',
       'usermod -aG docker ec2-user',
+
+      // Configure Nginx reverse proxy: public port 80 -> internal container port 127.0.0.1:5000.
+      `cat <<'EOF' > /etc/nginx/nginx.conf`,
+      'user nginx;',
+      'worker_processes auto;',
+      'error_log /var/log/nginx/error.log notice;',
+      'pid /run/nginx.pid;',
+      '',
+      'events {',
+      '    worker_connections 1024;',
+      '}',
+      '',
+      'http {',
+      '    include /etc/nginx/mime.types;',
+      '    default_type application/octet-stream;',
+      '    sendfile on;',
+      '    keepalive_timeout 65;',
+      '',
+      '    server {',
+      '        listen 80 default_server;',
+      '        listen [::]:80 default_server;',
+      '        server_name _;',
+      '',
+      '        location / {',
+      '            proxy_pass http://127.0.0.1:5000;',
+      '            proxy_http_version 1.1;',
+      '            proxy_set_header Host $host;',
+      '            proxy_set_header X-Real-IP $remote_addr;',
+      '            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+      '            proxy_set_header X-Forwarded-Proto $scheme;',
+      '        }',
+      '    }',
+      '}',
+      'EOF',
+      'nginx -t',
+      'systemctl enable --now nginx',
+
+      // Create application and backup directories.
       'mkdir -p /usr/local/lib/docker/cli-plugins',
       'mkdir -p /opt/vanguard-ops/backups',
+      'mkdir -p /opt/vanguard-ops/data',
+      'chmod 700 /opt/vanguard-ops',
+      'chmod 700 /opt/vanguard-ops/backups',
+      'chmod 700 /opt/vanguard-ops/data',
+
+      // AWS runtime configuration (non-secret metadata only; JWT_SECRET must be injected at runtime).
       `cat <<'EOF' > /opt/vanguard-ops/aws-runtime.env`,
       `VANGUARD_BACKUP_BUCKET=${props.backupBucket.bucketName}`,
       `VANGUARD_LOG_GROUP=${this.appLogGroup.logGroupName}`,
@@ -119,28 +199,141 @@ export class Ec2AppHostConstruct extends Construct {
       'NODE_ENV=production',
       'DATA_DIR=/app/data',
       'EOF',
+      'chmod 600 /opt/vanguard-ops/aws-runtime.env',
+
+      // SQLite backup script with validation and failure handling.
       `cat <<'EOF' > /opt/vanguard-ops/backup-sqlite.sh`,
       '#!/usr/bin/env bash',
       'set -euo pipefail',
+      'umask 077',
       'source /opt/vanguard-ops/aws-runtime.env',
+      '',
+      'CONTAINER_NAME="vanguard-ops"',
+      'DB_PATH="/app/data/vanguard_ops.sqlite"',
       'TIMESTAMP=$(date -u +"%Y%m%dT%H%M%SZ")',
       'BACKUP_FILE="/opt/vanguard-ops/backups/vanguard_ops_${TIMESTAMP}.sqlite"',
-      'docker cp vanguard-ops:/app/data/vanguard_ops.sqlite "${BACKUP_FILE}"',
-      'aws s3 cp "${BACKUP_FILE}" "s3://${VANGUARD_BACKUP_BUCKET}/backups/vanguard_ops_${TIMESTAMP}.sqlite" --only-show-errors',
-      'rm -f "${BACKUP_FILE}"',
+      '',
+      'echo "Starting Vanguard Ops SQLite backup: ${TIMESTAMP}"',
+      '',
+      'CONTAINER_STATE=$(docker inspect -f "{{.State.Running}}" "$CONTAINER_NAME" 2>/dev/null || true)',
+      'if [[ "$CONTAINER_STATE" != "true" ]]; then',
+      '  echo "ERROR: Vanguard Ops container is not running."',
+      '  exit 1',
+      'fi',
+      '',
+      'if ! docker exec "$CONTAINER_NAME" test -f "$DB_PATH"; then',
+      '  echo "ERROR: SQLite database not found: $DB_PATH"',
+      '  exit 1',
+      'fi',
+      '',
+      'echo "Copying SQLite database from container..."',
+      'docker cp "${CONTAINER_NAME}:${DB_PATH}" "$BACKUP_FILE"',
+      '',
+      'echo "Uploading backup to S3..."',
+      'if aws s3 cp "$BACKUP_FILE" "s3://${VANGUARD_BACKUP_BUCKET}/backups/vanguard_ops_${TIMESTAMP}.sqlite" --only-show-errors; then',
+      '  echo "Backup uploaded successfully."',
+      '  rm -f "$BACKUP_FILE"',
+      'else',
+      '  echo "ERROR: S3 upload failed. Local backup preserved at $BACKUP_FILE"',
+      '  exit 1',
+      'fi',
+      '',
+      'echo "Vanguard Ops backup completed successfully."',
       'EOF',
-      'chmod +x /opt/vanguard-ops/backup-sqlite.sh',
+
+      'chmod 700 /opt/vanguard-ops/backup-sqlite.sh',
+
+      // Ensure backup log file exists before CloudWatch Agent starts tailing it.
+      'touch /var/log/vanguard-ops-backup.log',
+      'chmod 640 /var/log/vanguard-ops-backup.log',
+
+      // Schedule daily SQLite backup at 2:00 AM UTC.
+      `cat <<'EOF' > /etc/cron.d/vanguard-ops-backup`,
+      '0 2 * * * root /opt/vanguard-ops/backup-sqlite.sh >> /var/log/vanguard-ops-backup.log 2>&1',
+      'EOF',
+      'chmod 0644 /etc/cron.d/vanguard-ops-backup',
+
+      // Configure and start Amazon CloudWatch Agent for log forwarding and host metrics.
+      'mkdir -p /opt/aws/amazon-cloudwatch-agent/etc',
+      `cat <<'EOF' > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json`,
+      '{',
+      '  "agent": {',
+      '    "metrics_collection_interval": 60,',
+      '    "run_as_user": "root"',
+      '  },',
+      '  "logs": {',
+      '    "logs_collected": {',
+      '      "files": {',
+      '        "collect_list": [',
+      '          {',
+      '            "file_path": "/var/lib/docker/containers/*/*-json.log",',
+      `            "log_group_name": "${this.appLogGroup.logGroupName}",`,
+      '            "log_stream_name": "{instance_id}/docker-containers"',
+      '          },',
+      '          {',
+      '            "file_path": "/var/log/vanguard-ops-backup.log",',
+      `            "log_group_name": "${this.appLogGroup.logGroupName}",`,
+      '            "log_stream_name": "{instance_id}/sqlite-backup"',
+      '          },',
+      '          {',
+      '            "file_path": "/var/log/nginx/access.log",',
+      `            "log_group_name": "${this.appLogGroup.logGroupName}",`,
+      '            "log_stream_name": "{instance_id}/nginx-access"',
+      '          },',
+      '          {',
+      '            "file_path": "/var/log/nginx/error.log",',
+      `            "log_group_name": "${this.appLogGroup.logGroupName}",`,
+      '            "log_stream_name": "{instance_id}/nginx-error"',
+      '          }',
+      '        ]',
+      '      }',
+      '    }',
+      '  },',
+      '  "metrics": {',
+      '    "namespace": "VanguardOps/Application",',
+      '    "append_dimensions": {',
+      '      "InstanceId": "${aws:InstanceId}"',
+      '    },',
+      '    "metrics_collected": {',
+      '      "mem": {',
+      '        "measurement": ["mem_used_percent"]',
+      '      },',
+      '      "disk": {',
+      '        "measurement": ["used_percent"],',
+      '        "resources": ["/"]',
+      '      }',
+      '    }',
+      '  }',
+      '}',
+      'EOF',
+      'chmod 600 /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json',
+      '/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json',
     );
 
+    // EC2 instance configuration.
     this.instance = new ec2.Instance(this, 'VanguardOpsHost', {
       vpc: this.vpc,
-      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
+      vpcSubnets: {
+        subnetType: ec2.SubnetType.PUBLIC,
+      },
       securityGroup: this.securityGroup,
       role: this.instanceRole,
-      instanceType: props.instanceType ?? ec2.InstanceType.of(ec2.InstanceClass.T3, ec2.InstanceSize.MICRO),
+
+      instanceType:
+        props.instanceType ??
+        ec2.InstanceType.of(
+          ec2.InstanceClass.T3,
+          ec2.InstanceSize.MICRO,
+        ),
+
       machineImage: ec2.MachineImage.latestAmazonLinux2023(),
+
+      // Require IMDSv2 for improved instance metadata security.
       requireImdsv2: true,
+
       userData,
+
+      // Encrypted root EBS volume.
       blockDevices: [
         {
           deviceName: '/dev/xvda',

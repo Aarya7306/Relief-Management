@@ -22,15 +22,15 @@ The cloud architecture hosts the existing Dockerized Vanguard Ops full-stack app
 +---------------------------------------+   +---------------------------------------+
 | VanguardOpsComputeStack               |   | VanguardOpsObservabilityStack         |
 |  - Lookup-free Public VPC (no NAT GW) |   |  - SNS Operational Alerts Topic (KMS) |
-|  - Security Group (80, 5000; no SSH)  |   |  - CloudWatch EC2 CPU Alarm (>= 80%)  |
-|  - EC2 t3.micro (AL2023 + Docker)     |   |  - CloudWatch Dashboard               |
-|  - CloudWatch LogGroup (/vanguard-ops)|   |  - EventBridge Rules (Cron + EC2/CW)  |
+|  - Security Group (Port 80; no SSH)   |   |  - CloudWatch EC2 CPU Alarm (>= 80%)  |
+|  - EC2 t3.micro (AL2023 + Docker/Nginx)|  |  - CloudWatch Dashboard               |
+|  - CloudWatch LogGroup + CW Agent     |   |  - EventBridge Rules (Cron + EC2/CW)  |
 |  - Least-Privilege EC2 Instance Role  |   |  - Node.js 22 Incident Lambda + Role  |
 +---------------------------------------+   +---------------------------------------+
 ```
 
 ### Database Strategy (SQLite + S3 + DynamoDB)
-- **Existing Application Database (`node:sqlite`)**: Kept intact inside the EC2 Docker persistent volume (`/app/data/vanguard_ops.sqlite`). No unnecessary schema rewrite or forced migration is performed.
+- **Existing Application Database (`node:sqlite`)**: Kept intact inside the persistent Docker volume (`vanguard_relief_data` mounted at `/app/data`, storing `/app/data/vanguard_ops.sqlite`). Both [docker-compose.yml](../docker-compose.yml) (`container_name: vanguard-ops`) and `/opt/vanguard-ops/backup-sqlite.sh` use the fixed container name `vanguard-ops` so backups remain consistent without relying on Compose project-prefixed names. No unnecessary schema rewrite or forced migration is performed.
 - **Amazon S3 (`BackupStorageConstruct`)**: Stores periodic encrypted SQLite backups under the `backups/` prefix, transitions objects to `STANDARD_IA` after 30 days, and expires noncurrent versions after 90 days.
 - **Amazon DynamoDB (`IncidentRecordsConstruct`)**: Stores cloud operational incident telemetry (EC2 state transitions, CloudWatch alarm changes, and scheduled health checkpoints) with TTL expiration and a `status-recordedAt-index` GSI.
 
@@ -78,7 +78,7 @@ No permanent IAM users or static access keys (`AWS::IAM::User`, `AWS::IAM::Acces
 | Role | Trust Principal | Granted Permissions | Scope / Constraints |
 |---|---|---|---|
 | **EC2 Instance Role** (`Ec2InstanceRole`) | `ec2.amazonaws.com` | `s3:PutObject*`, `s3:Abort*` | Scoped strictly to `backups/*` in the backup S3 bucket via `grantPut(role, 'backups/*')`. |
-| | | `logs:CreateLogStream`, `logs:PutLogEvents` | Scoped strictly to `/vanguard-ops/application` log group via `appLogGroup.grantWrite(role)`. |
+| | | `logs:CreateLogStream`, `logs:PutLogEvents`, `logs:DescribeLogStreams` | Scoped strictly to `/vanguard-ops/application` log group via `appLogGroup.grantWrite(role)` and log-group ARN policy. |
 | | | `cloudwatch:PutMetricData` | `Resource: "*"` is required by AWS IAM for `PutMetricData`, constrained via `StringEquals` on `cloudwatch:namespace = VanguardOps/Application`. |
 | | | `AmazonSSMManagedInstanceCore` | Enables AWS Systems Manager Session Manager access without opening SSH port 22. |
 | **Lambda Execution Role** (`IncidentHandlerRole`) | `lambda.amazonaws.com` | DynamoDB CRUD + Query | Scoped strictly to `OperationalIncidentsTable` and its GSI via `grantReadWriteData(role)`. |
@@ -86,12 +86,21 @@ No permanent IAM users or static access keys (`AWS::IAM::User`, `AWS::IAM::Acces
 | | | `logs:CreateLogStream`, `logs:PutLogEvents` | Scoped strictly to `/aws/lambda/vanguard-ops-incident-handler` via `lambdaLogGroup.grantWrite(role)` (avoids wildcard `AWSLambdaBasicExecutionRole`). |
 
 ### Secure Future Jenkins Deployment Authentication
-The current `Jenkinsfile` runs local CI validation only (no AWS credentials or deployment stage). When AWS deployment is enabled in the future:
+The local CI stages in [Jenkinsfile](../Jenkinsfile) (Stages 1–12) run offline without AWS credentials or deployment. Registry publishing (`PUBLISH_DOCKER_IMAGE=false`) and EC2 SSM deployment (`DEPLOY_TO_AWS_EC2=false`) are disabled by default and additionally gated by explicit manual approval (`input`). When AWS deployment is enabled in the future:
 1. **Do NOT** generate IAM User access keys (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) or commit secrets.
 2. **Preferred approaches**:
-   - **Jenkins hosted on EC2**: Attach an EC2 Instance Profile IAM Role to the Jenkins agent and use `sts:AssumeRole` into a scoped `VanguardOpsDeploymentRole`.
+   - **Jenkins hosted on EC2**: Attach an EC2 Instance Profile IAM Role to the Jenkins agent and use `sts:AssumeRole` into a scoped `VanguardOpsDeploymentRole` (granting `ssm:SendCommand` and `ssm:GetCommandInvocation` on the target EC2 instance).
    - **External / GitHub-integrated CI**: Configure an IAM OIDC Identity Provider (`sts:AssumeRoleWithWebIdentity`) with short-lived temporary tokens.
-3. **Least-privilege deployment policy**: Grant the deployment role permission only to assume CDK bootstrap roles (`arn:aws:iam::<ACCOUNT_ID>:role/cdk-*`) rather than `AdministratorAccess`.
+3. **Least-privilege deployment policy**: Grant the deployment role permission only to assume CDK bootstrap roles (`arn:aws:iam::<ACCOUNT_ID>:role/cdk-*`) and run scoped SSM commands on the `VanguardOps` EC2 host rather than `AdministratorAccess`.
+4. **Required Jenkins Credentials**:
+   - `vanguard-ops-jwt-secret` (**Secret text**): used by local Smoke Test and Docker Compose stages.
+   - `dockerhub-credentials` (**Username with password**, optional): used only when `PUBLISH_DOCKER_IMAGE=true` with your own `DOCKER_IMAGE` repo.
+5. **EC2 Runtime Secret (`JWT_SECRET_SSM_PARAM`)**: Store the EC2 production `JWT_SECRET` in AWS SSM Parameter Store (`SecureString`, default `/vanguard-ops/prod/jwt-secret`) and grant the EC2 instance role `ssm:GetParameter` scoped to that parameter ARN (and `kms:Decrypt` if using a customer-managed KMS key) before running Stage 14 so the secret never passes through SSM `SendCommand` arguments.
+
+### Secure Container Image Pull & Runtime Secrets on EC2
+- Never hardcode Docker Hub/GHCR tokens, `JWT_SECRET`, or passwords in CDK source code or EC2 User Data.
+- On EC2, Nginx forwards public port `80` to `127.0.0.1:5000` (port `5000` is kept internal-only), and the container should be launched with `--name vanguard-ops` and `-p 127.0.0.1:5000:5000 --env-file /opt/vanguard-ops/aws-runtime.env` so `/opt/vanguard-ops/backup-sqlite.sh` can back up `/app/data/vanguard_ops.sqlite`.
+- Supply private registry credentials and `JWT_SECRET` only at deploy/runtime via **Jenkins Credentials** (over AWS SSM Session Manager / `SendCommand`), **AWS Systems Manager Parameter Store (`SecureString`)**, or **AWS Secrets Manager** (granting the EC2 role read access strictly to the specific parameter/secret ARN when enabled).
 
 ---
 

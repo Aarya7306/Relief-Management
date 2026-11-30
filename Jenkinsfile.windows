@@ -63,16 +63,16 @@ pipeline {
         }
 
         
-      stage('Deploy Application') {
-    steps {
-
-        bat 'echo JWT_SECRET=mySuperSecretKey123 > .env'
-
-        bat 'type .env'
-
-        bat 'docker compose up -d'
-    }
-}
+        stage('Deploy Application') {
+            steps {
+                withCredentials([string(credentialsId: 'vanguard-ops-jwt-secret', variable: 'JWT_SECRET')]) {
+                    bat 'node -e "const q = String.fromCharCode(39); require(\'fs\').writeFileSync(\'.env\', \'NODE_ENV=production\\nJWT_SECRET=\' + q + process.env.JWT_SECRET + q + \'\\n\')"'
+                    bat 'docker compose down || exit /b 0'
+                    bat 'docker compose up -d --build'
+                    bat 'powershell -NoProfile -Command "Start-Sleep -Seconds 5; $res = Invoke-RestMethod -Uri http://localhost:5000/api/health; if ($res.status -ne \'ONLINE\') { exit 1 }"'
+                }
+            }
+        }
     
 
     }

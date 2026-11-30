@@ -1,5 +1,6 @@
 services:
   vanguard-ops:
+    container_name: vanguard-ops
     build:
       context: .
       dockerfile: Dockerfile

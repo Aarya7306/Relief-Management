@@ -1,3 +1,6 @@
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { VanguardComputeStack } from '../lib/stacks/compute-stack';
@@ -125,15 +128,54 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
         ],
       });
     });
+    test('retains S3 backup bucket and DynamoDB table by default for disaster-data safety', () => {
+      const defaultApp = new cdk.App();
+      const defaultStorage = new VanguardStorageStack(defaultApp, 'DefaultStorageStack');
+      const defaultStorageTemplate = Template.fromStack(defaultStorage);
+
+      defaultStorageTemplate.hasResource('AWS::S3::Bucket', {
+        DeletionPolicy: 'Retain',
+        UpdateReplacePolicy: 'Retain',
+      });
+      defaultStorageTemplate.hasResource('AWS::DynamoDB::Table', {
+        DeletionPolicy: 'Retain',
+        UpdateReplacePolicy: 'Retain',
+      });
+    });
   });
 
   describe('EC2 Compute, VPC, and CloudWatch App LogGroup', () => {
-    test('creates lookup-free public VPC with zero NAT gateways', () => {
+    test('creates lookup-free public VPC (10.40.0.0/16, 2 AZs, IGW, zero NAT gateways)', () => {
       computeTemplate.resourceCountIs('AWS::EC2::VPC', 1);
+      computeTemplate.hasResourceProperties('AWS::EC2::VPC', {
+        CidrBlock: '10.40.0.0/16',
+        EnableDnsHostnames: true,
+        EnableDnsSupport: true,
+      });
+
+      computeTemplate.resourceCountIs('AWS::EC2::Subnet', 2);
+      computeTemplate.allResourcesProperties('AWS::EC2::Subnet', {
+        MapPublicIpOnLaunch: true,
+      });
+      computeTemplate.hasResourceProperties('AWS::EC2::Subnet', {
+        CidrBlock: '10.40.0.0/24',
+      });
+      computeTemplate.hasResourceProperties('AWS::EC2::Subnet', {
+        CidrBlock: '10.40.1.0/24',
+      });
+
+      computeTemplate.resourceCountIs('AWS::EC2::InternetGateway', 1);
+      computeTemplate.resourceCountIs('AWS::EC2::VPCGatewayAttachment', 1);
+      computeTemplate.hasResourceProperties('AWS::EC2::Route', {
+        DestinationCidrBlock: '0.0.0.0/0',
+        GatewayId: Match.anyValue(),
+      });
       computeTemplate.resourceCountIs('AWS::EC2::NatGateway', 0);
     });
 
-    test('creates security group for HTTP and port 5000 without public SSH', () => {
+    // UPDATED TEST: Port 80 is public, but ports 5000 and 22 are not.
+    test('creates secure HTTP security group without public app port or SSH', () => {
+      // Public HTTP access on port 80 is allowed.
       computeTemplate.hasResourceProperties('AWS::EC2::SecurityGroup', {
         SecurityGroupIngress: Match.arrayWith([
           Match.objectLike({
@@ -142,30 +184,60 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
             IpProtocol: 'tcp',
             CidrIp: '0.0.0.0/0',
           }),
-          Match.objectLike({
-            FromPort: 5000,
-            ToPort: 5000,
-            IpProtocol: 'tcp',
-            CidrIp: '0.0.0.0/0',
-          }),
         ]),
       });
 
+      // Public access to application port 5000 is not allowed.
+      computeTemplate.hasResourceProperties('AWS::EC2::SecurityGroup', {
+        SecurityGroupIngress: Match.not(
+          Match.arrayWith([
+            Match.objectLike({
+              FromPort: 5000,
+              ToPort: 5000,
+            }),
+          ]),
+        ),
+      });
+
+      // Public SSH access on port 22 is not allowed by default.
       computeTemplate.hasResourceProperties('AWS::EC2::SecurityGroup', {
         SecurityGroupIngress: Match.not(
           Match.arrayWith([
             Match.objectLike({
               FromPort: 22,
+              ToPort: 22,
             }),
           ]),
         ),
       });
     });
 
-    test('provisions t3.micro EC2 host with IMDSv2 enforced and encrypted GP3 root volume', () => {
+    test('allows optional SSH only when allowedSshCidr is explicitly provided', () => {
+      const sshApp = new cdk.App();
+      const sshStorage = new VanguardStorageStack(sshApp, 'SshTestStorageStack');
+      const sshCompute = new VanguardComputeStack(sshApp, 'SshTestComputeStack', {
+        backupBucket: sshStorage.backupBucket,
+        allowedSshCidr: '203.0.113.10/32',
+      });
+      const sshTemplate = Template.fromStack(sshCompute);
+
+      sshTemplate.hasResourceProperties('AWS::EC2::SecurityGroup', {
+        SecurityGroupIngress: Match.arrayWith([
+          Match.objectLike({
+            FromPort: 22,
+            ToPort: 22,
+            IpProtocol: 'tcp',
+            CidrIp: '203.0.113.10/32',
+          }),
+        ]),
+      });
+    });
+
+    test('provisions t3.micro EC2 host with AL2023, IMDSv2 enforced, and encrypted GP3 root volume', () => {
       computeTemplate.resourceCountIs('AWS::EC2::Instance', 1);
       computeTemplate.hasResourceProperties('AWS::EC2::Instance', {
         InstanceType: 't3.micro',
+        ImageId: Match.anyValue(),
         BlockDeviceMappings: [
           {
             DeviceName: '/dev/xvda',
@@ -187,10 +259,65 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
       });
     });
 
+    test('configures User Data for Docker, Nginx reverse proxy, SQLite backup, and CloudWatch Agent without secrets', () => {
+      const instances = computeTemplate.findResources('AWS::EC2::Instance');
+      const instanceLogicalId = Object.keys(instances)[0];
+      const userDataStr = JSON.stringify(instances[instanceLogicalId].Properties.UserData);
+
+      expect(userDataStr).toContain('docker');
+      expect(userDataStr).toContain('nginx');
+      expect(userDataStr).toContain('proxy_pass http://127.0.0.1:5000');
+      expect(userDataStr).toContain('amazon-cloudwatch-agent');
+      expect(userDataStr).toContain('amazon-cloudwatch-agent-ctl');
+      expect(userDataStr).toContain('/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json');
+      expect(userDataStr).toContain('VanguardOps/Application');
+      expect(userDataStr).toContain('CONTAINER_NAME=\\"vanguard-ops\\"');
+      expect(userDataStr).toContain('{{.State.Running}}');
+      expect(userDataStr).toContain('test -f \\"$DB_PATH\\"');
+      expect(userDataStr).toContain('/app/data/vanguard_ops.sqlite');
+      expect(userDataStr).toContain('/backups/vanguard_ops_');
+      expect(userDataStr).toContain('Local backup preserved at $BACKUP_FILE');
+
+      const composePath = path.resolve(__dirname, '../../../docker-compose.yml');
+      const composeContent = fs.readFileSync(composePath, 'utf8');
+      expect(composeContent).toMatch(/container_name:\s*vanguard-ops/);
+      expect(composeContent).toMatch(/DATA_DIR:\s*\/app\/data/);
+      expect(composeContent).toMatch(/relief_database:\/app\/data/);
+      expect(composeContent).toMatch(/name:\s*vanguard_relief_data/);
+
+      expect(userDataStr).not.toContain('JWT_SECRET');
+      expect(userDataStr).not.toContain('mySuperSecretKey');
+      expect(userDataStr).not.toContain('DOCKER_PASSWORD');
+    });
+
     test('provisions CloudWatch application log group with 30-day retention', () => {
       computeTemplate.hasResourceProperties('AWS::Logs::LogGroup', {
         LogGroupName: '/vanguard-ops/application',
         RetentionInDays: 30,
+      });
+    });
+
+    test('exports all required compute stack outputs using resource attributes', () => {
+      const outputs = computeTemplate.toJSON().Outputs ?? {};
+
+      expect(outputs).toHaveProperty('Ec2InstanceId');
+      expect(outputs).toHaveProperty('Ec2PublicIp');
+      expect(outputs).toHaveProperty('Ec2PublicDns');
+      expect(outputs).toHaveProperty('AppLogGroupName');
+      expect(outputs).toHaveProperty('VpcId');
+      expect(outputs).toHaveProperty('SecurityGroupId');
+
+      computeTemplate.hasOutput('Ec2InstanceId', { Value: { Ref: Match.anyValue() } });
+      computeTemplate.hasOutput('Ec2PublicIp', {
+        Value: { 'Fn::GetAtt': [Match.anyValue(), 'PublicIp'] },
+      });
+      computeTemplate.hasOutput('Ec2PublicDns', {
+        Value: { 'Fn::GetAtt': [Match.anyValue(), 'PublicDnsName'] },
+      });
+      computeTemplate.hasOutput('AppLogGroupName', { Value: { Ref: Match.anyValue() } });
+      computeTemplate.hasOutput('VpcId', { Value: { Ref: Match.anyValue() } });
+      computeTemplate.hasOutput('SecurityGroupId', {
+        Value: { 'Fn::GetAtt': [Match.anyValue(), 'GroupId'] },
       });
     });
   });
@@ -231,10 +358,23 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
             Match.objectLike({
               Effect: 'Allow',
               Action: Match.arrayWith(['s3:PutObject', 's3:Abort*']),
+              Resource: {
+                'Fn::Join': [
+                  '',
+                  [
+                    Match.anyValue(),
+                    '/backups/*',
+                  ],
+                ],
+              },
             }),
             Match.objectLike({
               Effect: 'Allow',
               Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+            }),
+            Match.objectLike({
+              Effect: 'Allow',
+              Action: 'logs:DescribeLogStreams',
             }),
             Match.objectLike({
               Effect: 'Allow',
