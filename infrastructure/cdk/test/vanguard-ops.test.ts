@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
+import * as kms from 'aws-cdk-lib/aws-kms';
 import { VanguardComputeStack } from '../lib/stacks/compute-stack';
 import { VanguardObservabilityStack } from '../lib/stacks/observability-stack';
 import { VanguardStorageStack } from '../lib/stacks/storage-stack';
@@ -267,8 +268,18 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
       expect(userDataStr).toContain('docker');
       expect(userDataStr).toContain('nginx');
       expect(userDataStr).toContain('proxy_pass http://127.0.0.1:5000');
+      expect(userDataStr).toContain('error_page 502 =503 /_vanguard_unavailable');
+      expect(userDataStr).toContain('return 503');
       expect(userDataStr).toContain('amazon-cloudwatch-agent');
       expect(userDataStr).toContain('amazon-cloudwatch-agent-ctl');
+      expect(userDataStr).toContain('awscli-2');
+      expect(userDataStr).toContain('aws --version');
+      expect(userDataStr).not.toMatch(/\bawscli\b(?!-2)/);
+      expect(userDataStr).toContain('/opt/vanguard-ops/bootstrap-container.sh');
+      expect(userDataStr).toContain('vanguard-ops-bootstrap.service');
+      expect(userDataStr).toContain('/vanguard-ops/prod/jwt-secret');
+      expect(userDataStr).toContain('--with-decryption');
+      expect(userDataStr).toContain('--env-file /opt/vanguard-ops/app.env');
       expect(userDataStr).toContain('/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json');
       expect(userDataStr).toContain('VanguardOps/Application');
       expect(userDataStr).toContain('CONTAINER_NAME=\\"vanguard-ops\\"');
@@ -277,6 +288,14 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
       expect(userDataStr).toContain('/app/data/vanguard_ops.sqlite');
       expect(userDataStr).toContain('/backups/vanguard_ops_');
       expect(userDataStr).toContain('Local backup preserved at $BACKUP_FILE');
+      expect(userDataStr).toContain('aaryashendaware/relief-management:latest');
+      expect(userDataStr).not.toContain('riyashah3006/relief-management');
+
+      // Verify container bootstrap runs before starting Nginx so first boot avoids 502 responses.
+      const bootstrapIndex = userDataStr.indexOf('/opt/vanguard-ops/bootstrap-container.sh >> /var/log/vanguard-ops-bootstrap.log');
+      const nginxStartIndex = userDataStr.indexOf('systemctl enable --now nginx');
+      expect(bootstrapIndex).toBeGreaterThan(-1);
+      expect(nginxStartIndex).toBeGreaterThan(bootstrapIndex);
 
       const composePath = path.resolve(__dirname, '../../../docker-compose.yml');
       const composeContent = fs.readFileSync(composePath, 'utf8');
@@ -285,8 +304,10 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
       expect(composeContent).toMatch(/relief_database:\/app\/data/);
       expect(composeContent).toMatch(/name:\s*vanguard_relief_data/);
 
-      expect(userDataStr).not.toContain('JWT_SECRET');
+      // Ensure no hardcoded secrets appear in User Data (JWT_SECRET is only fetched dynamically from SSM).
+      expect(userDataStr).not.toMatch(/JWT_SECRET\s*=\s*['"]?[A-Za-z0-9!@#$%^&*_+-]{6,}/);
       expect(userDataStr).not.toContain('mySuperSecretKey');
+      expect(userDataStr).not.toContain('development-only-secret');
       expect(userDataStr).not.toContain('DOCKER_PASSWORD');
     });
 
@@ -385,6 +406,112 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
                 },
               },
             }),
+            Match.objectLike({
+              Sid: 'ReadJwtSecretSsmParameter',
+              Effect: 'Allow',
+              Action: 'ssm:GetParameter',
+              Resource: {
+                'Fn::Join': [
+                  '',
+                  [
+                    'arn:',
+                    { Ref: 'AWS::Partition' },
+                    ':ssm:',
+                    { Ref: 'AWS::Region' },
+                    ':',
+                    { Ref: 'AWS::AccountId' },
+                    ':parameter/vanguard-ops/prod/jwt-secret',
+                  ],
+                ],
+              },
+            }),
+            Match.objectLike({
+              Sid: 'DecryptJwtSecretSsmParameter',
+              Effect: 'Allow',
+              Action: 'kms:Decrypt',
+              Resource: {
+                'Fn::Join': [
+                  '',
+                  [
+                    'arn:',
+                    { Ref: 'AWS::Partition' },
+                    ':kms:',
+                    { Ref: 'AWS::Region' },
+                    ':',
+                    { Ref: 'AWS::AccountId' },
+                    ':key/*',
+                  ],
+                ],
+              },
+              Condition: {
+                StringEquals: {
+                  'kms:ViaService': {
+                    'Fn::Join': ['', ['ssm.', { Ref: 'AWS::Region' }, '.amazonaws.com']],
+                  },
+                  'kms:EncryptionContext:PARAMETER_ARN': {
+                    'Fn::Join': [
+                      '',
+                      [
+                        'arn:',
+                        { Ref: 'AWS::Partition' },
+                        ':ssm:',
+                        { Ref: 'AWS::Region' },
+                        ':',
+                        { Ref: 'AWS::AccountId' },
+                        ':parameter/vanguard-ops/prod/jwt-secret',
+                      ],
+                    ],
+                  },
+                },
+              },
+            }),
+          ]),
+        },
+      });
+    });
+
+    test('scopes EC2 KMS decryption permission to an explicit jwtSecretKmsKey when provided', () => {
+      const kmsApp = new cdk.App();
+      const kmsStorage = new VanguardStorageStack(kmsApp, 'KmsTestStorageStack');
+      const customKey = new kms.Key(kmsStorage, 'JwtSecretCmk');
+      const kmsCompute = new VanguardComputeStack(kmsApp, 'KmsTestComputeStack', {
+        backupBucket: kmsStorage.backupBucket,
+        jwtSecretKmsKey: customKey,
+      });
+      const kmsComputeTemplate = Template.fromStack(kmsCompute);
+
+      kmsComputeTemplate.hasResourceProperties('AWS::IAM::Policy', {
+        PolicyDocument: {
+          Statement: Match.arrayWith([
+            Match.objectLike({
+              Sid: 'DecryptJwtSecretSsmParameter',
+              Effect: 'Allow',
+              Action: 'kms:Decrypt',
+              Resource: {
+                'Fn::ImportValue': Match.stringLikeRegexp('JwtSecretCmk'),
+              },
+              Condition: {
+                StringEquals: {
+                  'kms:ViaService': {
+                    'Fn::Join': ['', ['ssm.', { Ref: 'AWS::Region' }, '.amazonaws.com']],
+                  },
+                  'kms:EncryptionContext:PARAMETER_ARN': {
+                    'Fn::Join': [
+                      '',
+                      [
+                        'arn:',
+                        { Ref: 'AWS::Partition' },
+                        ':ssm:',
+                        { Ref: 'AWS::Region' },
+                        ':',
+                        { Ref: 'AWS::AccountId' },
+                        ':parameter/vanguard-ops/prod/jwt-secret',
+                      ],
+                    ],
+                  },
+                },
+              },
+            }),
           ]),
         },
       });
@@ -401,6 +528,7 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
             }),
           ]),
         },
+        ManagedPolicyArns: Match.absent(),
       });
 
       observabilityTemplate.hasResourceProperties('AWS::IAM::Policy', {
@@ -409,14 +537,43 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
             Match.objectLike({
               Effect: 'Allow',
               Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+              Resource: {
+                'Fn::GetAtt': [Match.stringLikeRegexp('IncidentHandlerLogGroup'), 'Arn'],
+              },
             }),
             Match.objectLike({
               Effect: 'Allow',
               Action: Match.arrayWith(['dynamodb:BatchGetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem']),
+              Resource: [
+                {
+                  'Fn::ImportValue': Match.stringLikeRegexp('OperationalIncidentsTable'),
+                },
+                {
+                  'Fn::Join': [
+                    '',
+                    [
+                      {
+                        'Fn::ImportValue': Match.stringLikeRegexp('OperationalIncidentsTable'),
+                      },
+                      '/index/*',
+                    ],
+                  ],
+                },
+              ],
             }),
             Match.objectLike({
               Effect: 'Allow',
               Action: 'sns:Publish',
+              Resource: {
+                Ref: Match.stringLikeRegexp('OperationalAlertsTopic'),
+              },
+            }),
+            Match.objectLike({
+              Effect: 'Allow',
+              Action: ['kms:Decrypt', 'kms:GenerateDataKey*'],
+              Resource: {
+                'Fn::GetAtt': [Match.stringLikeRegexp('OperationalAlertsKey'), 'Arn'],
+              },
             }),
           ]),
         },
@@ -425,20 +582,77 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
   });
 
   describe('CloudWatch, SNS, Lambda, and EventBridge Automation', () => {
-    test('provisions encrypted SNS topic with TLS enforcement policy', () => {
+    test('provisions customer-managed KMS key and encrypted SNS topic allowing CloudWatch Alarm publishing over TLS', () => {
+      observabilityTemplate.resourceCountIs('AWS::KMS::Key', 1);
+      observabilityTemplate.hasResource('AWS::KMS::Key', {
+        DeletionPolicy: 'Delete',
+        UpdateReplacePolicy: 'Delete',
+        Properties: {
+          EnableKeyRotation: true,
+          PendingWindowInDays: 7,
+          KeyPolicy: {
+            Statement: Match.arrayWith([
+              Match.objectLike({
+                Sid: 'AllowCloudWatchAlarmsKmsUsage',
+                Effect: 'Allow',
+                Principal: { Service: 'cloudwatch.amazonaws.com' },
+                Action: ['kms:Decrypt', 'kms:GenerateDataKey*'],
+                Resource: '*',
+                Condition: {
+                  StringEquals: {
+                    'aws:SourceAccount': { Ref: 'AWS::AccountId' },
+                  },
+                  ArnLike: {
+                    'aws:SourceArn': {
+                      'Fn::Join': [
+                        '',
+                        ['arn:', { Ref: 'AWS::Partition' }, ':cloudwatch:', { Ref: 'AWS::Region' }, ':', { Ref: 'AWS::AccountId' }, ':alarm:*'],
+                      ],
+                    },
+                  },
+                },
+              }),
+            ]),
+          },
+        },
+      });
+
       observabilityTemplate.resourceCountIs('AWS::SNS::Topic', 1);
       observabilityTemplate.hasResourceProperties('AWS::SNS::Topic', {
         DisplayName: 'Vanguard Ops Cloud Operational Alerts',
+        KmsMasterKeyId: {
+          'Fn::GetAtt': [Match.stringLikeRegexp('OperationalAlertsKey'), 'Arn'],
+        },
       });
       observabilityTemplate.hasResourceProperties('AWS::SNS::TopicPolicy', {
         PolicyDocument: {
           Statement: Match.arrayWith([
             Match.objectLike({
+              Sid: 'DenyInsecureTransport',
               Effect: 'Deny',
               Action: 'sns:Publish',
               Condition: {
                 Bool: {
                   'aws:SecureTransport': 'false',
+                },
+              },
+            }),
+            Match.objectLike({
+              Sid: 'AllowCloudWatchAlarmsPublish',
+              Effect: 'Allow',
+              Principal: { Service: 'cloudwatch.amazonaws.com' },
+              Action: 'sns:Publish',
+              Resource: {
+                Ref: Match.stringLikeRegexp('OperationalAlertsTopic'),
+              },
+              Condition: {
+                StringEquals: {
+                  'aws:SourceAccount': { Ref: 'AWS::AccountId' },
+                },
+                ArnLike: {
+                  'aws:SourceArn': {
+                    'Fn::GetAtt': [Match.stringLikeRegexp('Ec2HighCpuAlarm'), 'Arn'],
+                  },
                 },
               },
             }),
@@ -454,6 +668,11 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
         Handler: 'incident-handler.handler',
         Timeout: 30,
         MemorySize: 256,
+        LoggingConfig: {
+          LogGroup: {
+            Ref: Match.stringLikeRegexp('IncidentHandlerLogGroup'),
+          },
+        },
         Environment: {
           Variables: Match.objectLike({
             INCIDENTS_TABLE_NAME: Match.anyValue(),
@@ -470,7 +689,7 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
       });
     });
 
-    test('provisions EC2 high-CPU CloudWatch alarm and operational dashboard', () => {
+    test('provisions EC2 high-CPU CloudWatch alarm wired to SNS and operational dashboard', () => {
       observabilityTemplate.resourceCountIs('AWS::CloudWatch::Alarm', 1);
       observabilityTemplate.hasResourceProperties('AWS::CloudWatch::Alarm', {
         Namespace: 'AWS/EC2',
@@ -481,32 +700,218 @@ describe('Vanguard Ops AWS CDK Infrastructure', () => {
         ComparisonOperator: 'GreaterThanOrEqualToThreshold',
         Statistic: 'Average',
         Period: 300,
+        Dimensions: [
+          {
+            Name: 'InstanceId',
+            Value: Match.anyValue(),
+          },
+        ],
+        AlarmActions: [
+          {
+            Ref: Match.stringLikeRegexp('OperationalAlertsTopic'),
+          },
+        ],
+        OKActions: [
+          {
+            Ref: Match.stringLikeRegexp('OperationalAlertsTopic'),
+          },
+        ],
       });
 
       observabilityTemplate.resourceCountIs('AWS::CloudWatch::Dashboard', 1);
       observabilityTemplate.hasResourceProperties('AWS::CloudWatch::Dashboard', {
         DashboardName: 'VanguardOps-CloudOperations',
       });
+
+      const dashboards = observabilityTemplate.findResources('AWS::CloudWatch::Dashboard');
+      const dashboardBodyStr = JSON.stringify(Object.values(dashboards)[0].Properties.DashboardBody);
+      expect(dashboardBodyStr).toContain('EC2 Host CPU Utilization (%)');
+      expect(dashboardBodyStr).toContain('Incident Lambda Invocations & Errors');
+      expect(dashboardBodyStr).toContain('Operational Alarm Status');
     });
 
-    test('provisions scheduled and event-driven EventBridge rules targeting Lambda', () => {
+    test('provisions scheduled and event-driven EventBridge rules targeting Lambda with permissions', () => {
       observabilityTemplate.resourceCountIs('AWS::Events::Rule', 3);
+      observabilityTemplate.resourceCountIs('AWS::Lambda::Permission', 3);
+
       observabilityTemplate.hasResourceProperties('AWS::Events::Rule', {
         ScheduleExpression: 'rate(6 hours)',
         State: 'ENABLED',
+        Targets: [
+          Match.objectLike({
+            Arn: {
+              'Fn::GetAtt': [Match.stringLikeRegexp('IncidentHandlerFunction'), 'Arn'],
+            },
+          }),
+        ],
       });
       observabilityTemplate.hasResourceProperties('AWS::Events::Rule', {
         EventPattern: {
           source: ['aws.ec2'],
           'detail-type': ['EC2 Instance State-change Notification'],
+          detail: {
+            'instance-id': [Match.anyValue()],
+            state: ['stopped', 'stopping', 'terminated', 'shutting-down'],
+          },
         },
+        Targets: [
+          Match.objectLike({
+            Arn: {
+              'Fn::GetAtt': [Match.stringLikeRegexp('IncidentHandlerFunction'), 'Arn'],
+            },
+          }),
+        ],
       });
       observabilityTemplate.hasResourceProperties('AWS::Events::Rule', {
         EventPattern: {
           source: ['aws.cloudwatch'],
           'detail-type': ['CloudWatch Alarm State Change'],
+          resources: [
+            {
+              'Fn::GetAtt': [Match.stringLikeRegexp('Ec2HighCpuAlarm'), 'Arn'],
+            },
+          ],
+        },
+        Targets: [
+          Match.objectLike({
+            Arn: {
+              'Fn::GetAtt': [Match.stringLikeRegexp('IncidentHandlerFunction'), 'Arn'],
+            },
+          }),
+        ],
+      });
+      observabilityTemplate.hasResourceProperties('AWS::Lambda::Permission', {
+        Action: 'lambda:InvokeFunction',
+        Principal: 'events.amazonaws.com',
+        SourceArn: {
+          'Fn::GetAtt': [Match.anyValue(), 'Arn'],
         },
       });
+    });
+
+    test('exports required observability stack outputs', () => {
+      const outputs = observabilityTemplate.toJSON().Outputs ?? {};
+      expect(outputs).toHaveProperty('AlertTopicArn');
+      expect(outputs).toHaveProperty('IncidentLambdaName');
+      expect(outputs).toHaveProperty('HighCpuAlarmName');
+    });
+
+    test('incident-handler Lambda records DynamoDB incidents and publishes SNS alerts for EC2/Alarm events', async () => {
+      const ddbSend = jest.fn().mockResolvedValue({});
+      const snsSend = jest.fn().mockResolvedValue({});
+
+      jest.resetModules();
+      jest.doMock('@aws-sdk/client-dynamodb', () => ({ DynamoDBClient: jest.fn(() => ({})) }), { virtual: true });
+      jest.doMock(
+        '@aws-sdk/lib-dynamodb',
+        () => ({
+          DynamoDBDocumentClient: { from: jest.fn(() => ({ send: ddbSend })) },
+          PutCommand: jest.fn((input) => ({ input })),
+        }),
+        { virtual: true },
+      );
+      jest.doMock(
+        '@aws-sdk/client-sns',
+        () => ({
+          SNSClient: jest.fn(() => ({ send: snsSend })),
+          PublishCommand: jest.fn((input) => ({ input })),
+        }),
+        { virtual: true },
+      );
+
+      process.env.INCIDENTS_TABLE_NAME = 'test-incidents-table';
+      process.env.ALERT_TOPIC_ARN = 'arn:aws:sns:ap-south-1:123456789012:test-topic';
+      process.env.EC2_INSTANCE_ID = 'i-test12345';
+
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { handler } = require('../lib/lambda/incident-handler.js');
+
+      const ec2Result = await handler({
+        source: 'aws.ec2',
+        'detail-type': 'EC2 Instance State-change Notification',
+        detail: { 'instance-id': 'i-test12345', state: 'stopped' },
+      });
+      expect(ec2Result).toMatchObject({ statusCode: 200, severity: 'CRITICAL', status: 'OPEN', notified: true });
+
+      const alarmOkResult = await handler({
+        source: 'aws.cloudwatch',
+        'detail-type': 'CloudWatch Alarm State Change',
+        detail: { alarmName: 'HighCpu', state: { value: 'OK' } },
+      });
+      expect(alarmOkResult).toMatchObject({ statusCode: 200, severity: 'INFO', status: 'RESOLVED', notified: false });
+
+      const scheduledResult = await handler({
+        source: 'aws.events',
+        'detail-type': 'Scheduled Event',
+        detail: {},
+      });
+      expect(scheduledResult).toMatchObject({
+        statusCode: 200,
+        severity: 'INFO',
+        status: 'HEALTH_CHECK_LOGGED',
+        notified: false,
+      });
+
+      expect(ddbSend).toHaveBeenCalledTimes(3);
+      expect(snsSend).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Stack Dependencies & Deployment Order', () => {
+    test('orders storage before compute and compute/storage before observability', () => {
+      const depApp = new cdk.App();
+      const storage = new VanguardStorageStack(depApp, 'VanguardOpsStorageStack');
+      const compute = new VanguardComputeStack(depApp, 'VanguardOpsComputeStack', {
+        backupBucket: storage.backupBucket,
+      });
+      compute.addStackDependency(storage);
+
+      const observability = new VanguardObservabilityStack(depApp, 'VanguardOpsObservabilityStack', {
+        ec2Instance: compute.instance,
+        incidentsTable: storage.incidentsTable,
+        appLogGroup: compute.appLogGroup,
+      });
+      observability.addStackDependency(compute);
+      observability.addStackDependency(storage);
+
+      expect(storage.dependencies).toEqual([]);
+      expect(compute.dependencies.map((d) => d.stackName)).toEqual(['VanguardOpsStorageStack']);
+      expect(observability.dependencies.map((d) => d.stackName)).toEqual([
+        'VanguardOpsComputeStack',
+        'VanguardOpsStorageStack',
+      ]);
+    });
+  });
+
+  describe('Jenkins Pipeline Readiness & Security', () => {
+    test('configures safe defaults, manual approval gate, ap-south-1 region, and no hardcoded secrets', () => {
+      const rootDir = path.resolve(__dirname, '../../..');
+      const jenkinsfile = fs.readFileSync(path.join(rootDir, 'Jenkinsfile'), 'utf8');
+      const jenkinsfileWin = fs.readFileSync(path.join(rootDir, 'Jenkinsfile.windows'), 'utf8');
+
+      expect(jenkinsfile).toMatch(/name:\s*'DOCKER_IMAGE',\s*defaultValue:\s*'aaryashendaware\/relief-management'/);
+      expect(jenkinsfile).not.toContain('riyashah3006/relief-management');
+      expect(jenkinsfile).toMatch(/name:\s*'PUBLISH_DOCKER_IMAGE',\s*defaultValue:\s*false/);
+      expect(jenkinsfile).toMatch(/name:\s*'DEPLOY_TO_AWS_EC2',\s*defaultValue:\s*false/);
+      expect(jenkinsfile).toMatch(/name:\s*'AWS_REGION',\s*defaultValue:\s*'ap-south-1'/);
+      expect(jenkinsfile).toContain("name: 'AWS_PROFILE'");
+      expect(jenkinsfile).toContain("credentialsId: 'vanguard-ops-jwt-secret'");
+      expect(jenkinsfile).toContain("credentialsId: 'dockerhub-credentials'");
+      expect(jenkinsfile).toContain('--password-stdin');
+      expect(jenkinsfile).toContain("defaultValue: '/vanguard-ops/prod/jwt-secret'");
+      expect(jenkinsfile).toMatch(/when\s*\{\s*beforeInput\s+true/);
+      expect(jenkinsfile).toContain("input {");
+      expect(jenkinsfile).toContain('vanguard-ops-prev');
+      expect(jenkinsfile).not.toContain('mySuperSecretKey');
+      expect(jenkinsfile).not.toContain('AKIA');
+
+      expect(jenkinsfileWin).toMatch(/IMAGE_NAME\s*=\s*'aaryashendaware\/relief-management'/);
+      expect(jenkinsfileWin).not.toContain('riyashah3006/relief-management');
+      expect(jenkinsfileWin).toContain("credentialsId: 'vanguard-ops-jwt-secret'");
+      expect(jenkinsfileWin).not.toContain('mySuperSecretKey');
+      expect(jenkinsfileWin).not.toContain('type .env');
+      expect(jenkinsfileWin).not.toMatch(/echo\s+.*JWT_SECRET/i);
+      expect(jenkinsfileWin).toMatch(/post\s*\{[\s\S]*always\s*\{[\s\S]*if exist \.env del \/f \/q \.env/);
     });
   });
 });

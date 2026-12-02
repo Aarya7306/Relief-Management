@@ -30,6 +30,7 @@ export interface OpsMonitoringConstructProps {
  * and an operational CloudWatch dashboard.
  */
 export class OpsMonitoringConstruct extends Construct {
+  public readonly alertTopicKey: kms.Key;
   public readonly alertTopic: sns.Topic;
   public readonly lambdaLogGroup: logs.LogGroup;
   public readonly lambdaRole: iam.Role;
@@ -44,11 +45,37 @@ export class OpsMonitoringConstruct extends Construct {
     super(scope, id);
 
     const cpuThreshold = props.cpuThresholdPercent ?? 80;
-    const snsKey = kms.Alias.fromAliasName(this, 'SnsManagedKey', 'alias/aws/sns');
+
+    // Customer-managed KMS key required so CloudWatch Alarms can be granted
+    // kms:Decrypt and kms:GenerateDataKey* permissions (not possible on alias/aws/sns).
+    this.alertTopicKey = new kms.Key(this, 'OperationalAlertsKey', {
+      description: 'Customer-managed KMS key for Vanguard Ops SNS operational alerts',
+      enableKeyRotation: true,
+      pendingWindow: cdk.Duration.days(7),
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    this.alertTopicKey.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowCloudWatchAlarmsKmsUsage',
+        effect: iam.Effect.ALLOW,
+        principals: [new iam.ServicePrincipal('cloudwatch.amazonaws.com')],
+        actions: ['kms:Decrypt', 'kms:GenerateDataKey*'],
+        resources: ['*'],
+        conditions: {
+          StringEquals: {
+            'aws:SourceAccount': cdk.Aws.ACCOUNT_ID,
+          },
+          ArnLike: {
+            'aws:SourceArn': `arn:${cdk.Aws.PARTITION}:cloudwatch:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:alarm:*`,
+          },
+        },
+      }),
+    );
 
     this.alertTopic = new sns.Topic(this, 'OperationalAlertsTopic', {
       displayName: 'Vanguard Ops Cloud Operational Alerts',
-      masterKey: snsKey,
+      masterKey: this.alertTopicKey,
     });
 
     // Enforce TLS-only publishing on the SNS topic.
@@ -124,6 +151,26 @@ export class OpsMonitoringConstruct extends Construct {
     const snsAlarmAction = new cw_actions.SnsAction(this.alertTopic);
     this.highCpuAlarm.addAlarmAction(snsAlarmAction);
     this.highCpuAlarm.addOkAction(snsAlarmAction);
+
+    // Explicit SNS topic policy permission required alongside the custom TopicPolicy
+    // so CloudWatch Alarms can publish alarm/OK state transitions to this topic.
+    this.alertTopic.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: 'AllowCloudWatchAlarmsPublish',
+        effect: iam.Effect.ALLOW,
+        principals: [new iam.ServicePrincipal('cloudwatch.amazonaws.com')],
+        actions: ['sns:Publish'],
+        resources: [this.alertTopic.topicArn],
+        conditions: {
+          StringEquals: {
+            'aws:SourceAccount': cdk.Aws.ACCOUNT_ID,
+          },
+          ArnLike: {
+            'aws:SourceArn': this.highCpuAlarm.alarmArn,
+          },
+        },
+      }),
+    );
 
     // 1. Scheduled operational checkpoint (every 6 hours)
     this.scheduledOpsRule = new events.Rule(this, 'ScheduledOpsCheckRule', {

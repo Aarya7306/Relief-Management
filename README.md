@@ -98,7 +98,7 @@ The root [Jenkinsfile](Jenkinsfile) runs the full local CI pipeline (Stages 1–
 
 Two optional gated stages in `Jenkinsfile` are **disabled by default** (`PUBLISH_DOCKER_IMAGE=false`, `DEPLOY_TO_AWS_EC2=false`):
 - **Stage 13 (`Push Docker Image to Registry (Optional)`)**: Uses Jenkins `Username with password` credential `dockerhub-credentials` (`docker login --password-stdin`). Override the `DOCKER_IMAGE` parameter with your own Docker Hub repository before enabling.
-- **Stage 14 (`Deploy to AWS EC2 (SSM - Manual Approval)`)**: Requires `DEPLOY_TO_AWS_EC2=true` **and** interactive Jenkins `input` approval. Deploys to `EC2_INSTANCE_ID` via AWS Systems Manager (`AWS-RunShellScript`), reads `JWT_SECRET` on EC2 from SSM Parameter Store (`JWT_SECRET_SSM_PARAM`, `SecureString`), restarts container `vanguard-ops` bound to `127.0.0.1:5000`, and verifies `/api/health`.
+- **Stage 14 (`Deploy to AWS EC2 (SSM - Manual Approval)`)**: Requires `DEPLOY_TO_AWS_EC2=true` **and** interactive Jenkins `input` approval. Defaults to region `ap-south-1` (optional `AWS_PROFILE` parameter such as `vanguard-sso`, or leave blank for IAM role/OIDC), retrieves `Ec2InstanceId` from `VanguardOpsComputeStack` if `EC2_INSTANCE_ID` is blank, deploys via AWS Systems Manager (`AWS-RunShellScript`, built with `node` so `jq` is not required), reads `JWT_SECRET` on EC2 from SSM Parameter Store (`JWT_SECRET_SSM_PARAM`, `SecureString`), restarts container `vanguard-ops` bound to `127.0.0.1:5000`, verifies `/api/health`, and rolls back to the previous container if health checks fail.
 
 #### Required Jenkins Credentials & Parameters
 | Item | Type | Purpose |

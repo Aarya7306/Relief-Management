@@ -1,6 +1,7 @@
 import * as cdk from 'aws-cdk-lib';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
@@ -9,6 +10,9 @@ import { Ec2AppHostConstruct } from '../constructs/ec2-app-host';
 export interface VanguardComputeStackProps extends cdk.StackProps {
   readonly backupBucket: s3.IBucket;
   readonly allowedSshCidr?: string;
+  readonly appImage?: string;
+  readonly jwtSecretSsmParamName?: string;
+  readonly jwtSecretKmsKey?: kms.IKey;
 }
 
 /**
@@ -29,6 +33,9 @@ export class VanguardComputeStack extends cdk.Stack {
     const appHost = new Ec2AppHostConstruct(this, 'Ec2AppHost', {
       backupBucket: props.backupBucket,
       allowedSshCidr: props.allowedSshCidr,
+      appImage: props.appImage,
+      jwtSecretSsmParamName: props.jwtSecretSsmParamName,
+      jwtSecretKmsKey: props.jwtSecretKmsKey,
     });
 
     this.vpc = appHost.vpc;
