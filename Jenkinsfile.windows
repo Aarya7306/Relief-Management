@@ -70,6 +70,39 @@ pipeline {
             }
         }
 
+        stage('Push Docker Image to Docker Hub') {
+            steps {
+                echo "Stage 7: Pushing Docker Image to Docker Hub"
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-credentials',
+                    usernameVariable: 'DOCKERHUB_USER',
+                    passwordVariable: 'DOCKERHUB_PASS'
+                )]) {
+                    bat '''
+                        @echo off
+                        setlocal
+                        set "DOCKER_CONFIG=%CD%\\.docker-hub-tmp"
+                        if exist "%DOCKER_CONFIG%" rmdir /s /q "%DOCKER_CONFIG%"
+                        mkdir "%DOCKER_CONFIG%" || exit /b 1
+                        set "PUSH_EXIT=0"
+                        node -e "const {spawnSync}=require('child_process'); const r=spawnSync('docker',['login','--username',process.env.DOCKERHUB_USER,'--password-stdin'],{input:process.env.DOCKERHUB_PASS,stdio:['pipe','inherit','inherit']}); if(r.error){console.error(r.error.message);process.exit(1);} process.exit(r.status ?? 1);"
+                        if errorlevel 1 set "PUSH_EXIT=1"
+                        if "%PUSH_EXIT%"=="0" (
+                            docker push "%IMAGE_NAME%:%BUILD_NUMBER%"
+                            if errorlevel 1 set "PUSH_EXIT=1"
+                        )
+                        if "%PUSH_EXIT%"=="0" (
+                            docker push "%IMAGE_NAME%:latest"
+                            if errorlevel 1 set "PUSH_EXIT=1"
+                        )
+                        docker logout >nul 2>&1
+                        if exist "%DOCKER_CONFIG%" rmdir /s /q "%DOCKER_CONFIG%"
+                        exit /b %PUSH_EXIT%
+                    '''
+                }
+            }
+        }
+
         
         stage('Deploy Application') {
             when {
@@ -91,6 +124,7 @@ pipeline {
     post {
         always {
             bat 'if exist .env del /f /q .env'
+            bat 'if exist .docker-hub-tmp rmdir /s /q .docker-hub-tmp'
         }
         success {
             echo "SUCCESS: Vanguard Ops Build and Deployment Pipeline Completed!"
