@@ -80,6 +80,7 @@ No permanent IAM users or static access keys (`AWS::IAM::User`, `AWS::IAM::Acces
 | **EC2 Instance Role** (`Ec2InstanceRole`) | `ec2.amazonaws.com` | `s3:PutObject*`, `s3:Abort*` | Scoped strictly to `backups/*` in the backup S3 bucket via `grantPut(role, 'backups/*')`. |
 | | | `logs:CreateLogStream`, `logs:PutLogEvents`, `logs:DescribeLogStreams` | Scoped strictly to `/vanguard-ops/application` log group via `appLogGroup.grantWrite(role)` and log-group ARN policy. |
 | | | `cloudwatch:PutMetricData` | `Resource: "*"` is required by AWS IAM for `PutMetricData`, constrained via `StringEquals` on `cloudwatch:namespace = VanguardOps/Application`. |
+| | | `ssm:GetParameter`, `kms:Decrypt` | Scoped strictly to `/vanguard-ops/prod/jwt-secret` parameter ARN (`kms:Decrypt` conditioned on `kms:ViaService = ssm.<region>.amazonaws.com` and `kms:EncryptionContext:PARAMETER_ARN`). |
 | | | `AmazonSSMManagedInstanceCore` | Enables AWS Systems Manager Session Manager access without opening SSH port 22. |
 | **Lambda Execution Role** (`IncidentHandlerRole`) | `lambda.amazonaws.com` | DynamoDB CRUD + Query | Scoped strictly to `OperationalIncidentsTable` and its GSI via `grantReadWriteData(role)`. |
 | | | `sns:Publish` | Scoped strictly to `OperationalAlertsTopic` via `grantPublish(role)`. |
@@ -95,7 +96,7 @@ The local CI stages in [Jenkinsfile](../Jenkinsfile) (Stages 1–12) run offline
 4. **Required Jenkins Credentials**:
    - `vanguard-ops-jwt-secret` (**Secret text**): used by local Smoke Test and Docker Compose stages.
    - `dockerhub-credentials` (**Username with password**, optional): used only when `PUBLISH_DOCKER_IMAGE=true` with your own `DOCKER_IMAGE` repo.
-5. **EC2 Runtime Secret (`JWT_SECRET_SSM_PARAM`)**: Store the EC2 production `JWT_SECRET` in AWS SSM Parameter Store (`SecureString`, default `/vanguard-ops/prod/jwt-secret`) and grant the EC2 instance role `ssm:GetParameter` scoped to that parameter ARN (and `kms:Decrypt` if using a customer-managed KMS key) before running Stage 14 so the secret never passes through SSM `SendCommand` arguments.
+5. **EC2 Runtime Secret (`JWT_SECRET_SSM_PARAM`)**: Create the EC2 production `JWT_SECRET` in AWS SSM Parameter Store (`SecureString`, default `/vanguard-ops/prod/jwt-secret`) prior to first boot or Stage 14. `Ec2InstanceRole` already grants least-privilege `ssm:GetParameter` and scoped `kms:Decrypt` (`kms:ViaService` + `kms:EncryptionContext:PARAMETER_ARN`) for that parameter so the secret is fetched on EC2 and never passes through SSM `SendCommand` arguments.
 
 ### Secure Container Image Pull & Runtime Secrets on EC2
 - Never hardcode Docker Hub/GHCR tokens, `JWT_SECRET`, or passwords in CDK source code or EC2 User Data.

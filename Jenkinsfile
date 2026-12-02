@@ -4,7 +4,7 @@ pipeline {
     parameters {
         string(
             name: 'DOCKER_IMAGE',
-            defaultValue: 'riyashah3006/relief-management',
+            defaultValue: 'aaryashendaware/relief-management',
             description: 'Container image repository (override with your own Docker Hub repo before enabling push)'
         )
         booleanParam(
@@ -20,12 +20,17 @@ pipeline {
         string(
             name: 'EC2_INSTANCE_ID',
             defaultValue: '',
-            description: 'Target EC2 instance ID from VanguardOpsComputeStack output Ec2InstanceId'
+            description: 'Target EC2 instance ID (if blank, Stage 14 looks up VanguardOpsComputeStack output Ec2InstanceId)'
         )
         string(
             name: 'AWS_REGION',
-            defaultValue: 'us-east-1',
+            defaultValue: 'ap-south-1',
             description: 'AWS region for SSM deployment'
+        )
+        string(
+            name: 'AWS_PROFILE',
+            defaultValue: '',
+            description: 'Optional AWS CLI profile (e.g. vanguard-sso for local SSO agents; leave blank for IAM role/OIDC)'
         )
         string(
             name: 'JWT_SECRET_SSM_PARAM',
@@ -236,6 +241,7 @@ pipeline {
 
         stage('Deploy to AWS EC2 (SSM - Manual Approval)') {
             when {
+                beforeInput true
                 expression { return params.DEPLOY_TO_AWS_EC2 == true }
             }
             options {
@@ -250,9 +256,6 @@ pipeline {
                 echo " Stage 14: Deploying Container to AWS EC2 via AWS SSM"
                 echo "=========================================================="
                 script {
-                    if (!params.EC2_INSTANCE_ID?.trim()) {
-                        error('EC2_INSTANCE_ID parameter is required when DEPLOY_TO_AWS_EC2 is enabled.')
-                    }
                     if (!params.JWT_SECRET_SSM_PARAM?.trim()) {
                         error('JWT_SECRET_SSM_PARAM parameter is required when DEPLOY_TO_AWS_EC2 is enabled.')
                     }
@@ -260,17 +263,33 @@ pipeline {
                 withEnv([
                     "TARGET_IMAGE=${params.DOCKER_IMAGE}:${env.IMAGE_TAG}",
                     "AWS_REGION=${params.AWS_REGION}",
-                    "EC2_INSTANCE_ID=${params.EC2_INSTANCE_ID}",
-                    "JWT_SECRET_SSM_PARAM=${params.JWT_SECRET_SSM_PARAM}",
+                    "AWS_PROFILE_PARAM=${params.AWS_PROFILE?.trim() ?: ''}",
+                    "EC2_INSTANCE_ID=${params.EC2_INSTANCE_ID?.trim() ?: ''}",
+                    "JWT_SECRET_SSM_PARAM=${params.JWT_SECRET_SSM_PARAM.trim()}",
                     "IMAGE_TAG=${env.IMAGE_TAG}",
                 ]) {
                     sh '''
                         set -euo pipefail
                         set +x
                         aws --version >/dev/null
+                        node --version >/dev/null
 
-                        if ! command -v jq >/dev/null 2>&1; then
-                          echo "ERROR: jq is required on the Jenkins agent to safely build SSM parameters."
+                        AWS_PROFILE_ARGS=""
+                        if [ -n "${AWS_PROFILE_PARAM}" ]; then
+                          AWS_PROFILE_ARGS="--profile ${AWS_PROFILE_PARAM}"
+                        fi
+
+                        INSTANCE_ID="${EC2_INSTANCE_ID}"
+                        if [ -z "${INSTANCE_ID}" ]; then
+                          INSTANCE_ID=$(aws cloudformation describe-stacks \
+                            ${AWS_PROFILE_ARGS} \
+                            --region "${AWS_REGION}" \
+                            --stack-name VanguardOpsComputeStack \
+                            --query "Stacks[0].Outputs[?OutputKey=='Ec2InstanceId'].OutputValue | [0]" \
+                            --output text 2>/dev/null || true)
+                        fi
+                        if [ -z "${INSTANCE_ID}" ] || [ "${INSTANCE_ID}" = "None" ]; then
+                          echo "ERROR: EC2_INSTANCE_ID was not provided and could not be retrieved from VanguardOpsComputeStack."
                           exit 1
                         fi
 
@@ -281,6 +300,7 @@ umask 077
 
 TARGET_IMAGE="${TARGET_IMAGE}"
 CONTAINER_NAME="vanguard-ops"
+PREV_CONTAINER="vanguard-ops-prev"
 
 # Fetch JWT_SECRET directly on EC2 from SSM Parameter Store SecureString (never logged or passed in SSM command text)
 JWT_VAL=\$(aws ssm get-parameter --region "${AWS_REGION}" --name "${JWT_SECRET_SSM_PARAM}" --with-decryption --query 'Parameter.Value' --output text)
@@ -294,8 +314,12 @@ chmod 600 /opt/vanguard-ops/app.env
 unset JWT_VAL
 
 docker pull "\$TARGET_IMAGE"
-docker stop "\$CONTAINER_NAME" >/dev/null 2>&1 || true
-docker rm "\$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+docker rm -f "\$PREV_CONTAINER" >/dev/null 2>&1 || true
+if docker inspect "\$CONTAINER_NAME" >/dev/null 2>&1; then
+  docker stop "\$CONTAINER_NAME" >/dev/null 2>&1 || true
+  docker rename "\$CONTAINER_NAME" "\$PREV_CONTAINER"
+fi
 
 docker run -d \\
   --name "\$CONTAINER_NAME" \\
@@ -312,23 +336,32 @@ docker run -d \\
 
 for i in \$(seq 1 12); do
   if curl -fsS http://127.0.0.1:5000/api/health >/dev/null && curl -fsS http://127.0.0.1/api/health >/dev/null; then
+    docker rm -f "\$PREV_CONTAINER" >/dev/null 2>&1 || true
     echo "EC2 health check passed via both 127.0.0.1:5000 and Nginx port 80."
     exit 0
   fi
   sleep 5
 done
 
-echo "ERROR: EC2 health check failed after 60s."
+echo "ERROR: EC2 health check failed after 60s; rolling back if previous container exists."
 docker logs --tail 30 "\$CONTAINER_NAME" || true
+docker rm -f "\$CONTAINER_NAME" >/dev/null 2>&1 || true
+if docker inspect "\$PREV_CONTAINER" >/dev/null 2>&1; then
+  docker rename "\$PREV_CONTAINER" "\$CONTAINER_NAME"
+  docker start "\$CONTAINER_NAME" >/dev/null
+  echo "Rolled back to previous container."
+fi
 exit 1
 EOF
 )
 
-                        PARAMS_JSON=$(jq -nc --arg cmd "$REMOTE_COMMANDS" '{commands: [$cmd]}')
+                        PARAMS_JSON=$(printf '%s' "$REMOTE_COMMANDS" | node -e "const fs=require('fs'); process.stdout.write(JSON.stringify({commands:[fs.readFileSync(0,'utf8')]}));")
                         COMMAND_ID=$(aws ssm send-command \
+                          ${AWS_PROFILE_ARGS} \
                           --region "${AWS_REGION}" \
-                          --instance-ids "${EC2_INSTANCE_ID}" \
+                          --instance-ids "${INSTANCE_ID}" \
                           --document-name "AWS-RunShellScript" \
+                          --timeout-seconds 300 \
                           --comment "Vanguard Ops deploy ${IMAGE_TAG}" \
                           --parameters "$PARAMS_JSON" \
                           --query 'Command.CommandId' \
@@ -336,29 +369,34 @@ EOF
 
                         echo "Sent SSM command: ${COMMAND_ID}"
                         aws ssm wait command-executed \
+                          ${AWS_PROFILE_ARGS} \
                           --region "${AWS_REGION}" \
                           --command-id "${COMMAND_ID}" \
-                          --instance-id "${EC2_INSTANCE_ID}" || true
+                          --instance-id "${INSTANCE_ID}" || true
 
                         STATUS=$(aws ssm get-command-invocation \
+                          ${AWS_PROFILE_ARGS} \
                           --region "${AWS_REGION}" \
                           --command-id "${COMMAND_ID}" \
-                          --instance-id "${EC2_INSTANCE_ID}" \
+                          --instance-id "${INSTANCE_ID}" \
                           --query 'Status' \
                           --output text)
 
                         aws ssm get-command-invocation \
+                          ${AWS_PROFILE_ARGS} \
                           --region "${AWS_REGION}" \
                           --command-id "${COMMAND_ID}" \
-                          --instance-id "${EC2_INSTANCE_ID}" \
+                          --instance-id "${INSTANCE_ID}" \
                           --query 'StandardOutputContent' \
                           --output text
 
                         if [ "$STATUS" != "Success" ]; then
+                          echo "SSM deployment status: ${STATUS}" >&2
                           aws ssm get-command-invocation \
+                            ${AWS_PROFILE_ARGS} \
                             --region "${AWS_REGION}" \
                             --command-id "${COMMAND_ID}" \
-                            --instance-id "${EC2_INSTANCE_ID}" \
+                            --instance-id "${INSTANCE_ID}" \
                             --query 'StandardErrorContent' \
                             --output text >&2
                           exit 1

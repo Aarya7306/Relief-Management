@@ -3,7 +3,7 @@ pipeline {
 
     environment {
     APP_NAME = 'vanguard-ops'
-    IMAGE_NAME = 'riyashah3006/relief-management'
+    IMAGE_NAME = 'aaryashendaware/relief-management'
     PORT = '5000'
     
 }
@@ -66,7 +66,7 @@ pipeline {
         stage('Deploy Application') {
             steps {
                 withCredentials([string(credentialsId: 'vanguard-ops-jwt-secret', variable: 'JWT_SECRET')]) {
-                    bat 'node -e "const q = String.fromCharCode(39); require(\'fs\').writeFileSync(\'.env\', \'NODE_ENV=production\\nJWT_SECRET=\' + q + process.env.JWT_SECRET + q + \'\\n\')"'
+                    bat '@node -e "const q = String.fromCharCode(39); require(\'fs\').writeFileSync(\'.env\', \'NODE_ENV=production\\nJWT_SECRET=\' + q + process.env.JWT_SECRET + q + \'\\n\')"'
                     bat 'docker compose down || exit /b 0'
                     bat 'docker compose up -d --build'
                     bat 'powershell -NoProfile -Command "Start-Sleep -Seconds 5; $res = Invoke-RestMethod -Uri http://localhost:5000/api/health; if ($res.status -ne \'ONLINE\') { exit 1 }"'
@@ -78,6 +78,9 @@ pipeline {
     }
 
     post {
+        always {
+            bat 'if exist .env del /f /q .env'
+        }
         success {
             echo "SUCCESS: Vanguard Ops Build and Deployment Pipeline Completed!"
         }

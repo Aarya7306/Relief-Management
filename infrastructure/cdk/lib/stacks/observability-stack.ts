@@ -4,6 +4,7 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as kms from 'aws-cdk-lib/aws-kms';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as sns from 'aws-cdk-lib/aws-sns';
@@ -22,6 +23,7 @@ export interface VanguardObservabilityStackProps extends cdk.StackProps {
  * notifications, Lambda incident automation, and EventBridge rules.
  */
 export class VanguardObservabilityStack extends cdk.Stack {
+  public readonly alertTopicKey: kms.Key;
   public readonly alertTopic: sns.Topic;
   public readonly lambdaLogGroup: logs.LogGroup;
   public readonly lambdaRole: iam.Role;
@@ -42,6 +44,7 @@ export class VanguardObservabilityStack extends cdk.Stack {
       cpuThresholdPercent: props.cpuThresholdPercent,
     });
 
+    this.alertTopicKey = monitoring.alertTopicKey;
     this.alertTopic = monitoring.alertTopic;
     this.lambdaLogGroup = monitoring.lambdaLogGroup;
     this.lambdaRole = monitoring.lambdaRole;

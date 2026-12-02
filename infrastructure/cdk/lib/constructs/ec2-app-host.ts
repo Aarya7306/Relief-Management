@@ -3,6 +3,7 @@
 import * as cdk from 'aws-cdk-lib';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
@@ -16,6 +17,15 @@ export interface Ec2AppHostConstructProps {
 
   /** Optional CIDR block allowed to connect over SSH. */
   readonly allowedSshCidr?: string;
+
+  /** Container image pulled on first EC2 boot (defaults to context appImage or aaryashendaware/relief-management:latest). */
+  readonly appImage?: string;
+
+  /** SSM Parameter Store SecureString name holding production JWT_SECRET. */
+  readonly jwtSecretSsmParamName?: string;
+
+  /** Optional KMS key used to decrypt the JWT secret SecureString parameter. */
+  readonly jwtSecretKmsKey?: kms.IKey;
 }
 
 /**
@@ -120,15 +130,63 @@ export class Ec2AppHostConstruct extends Construct {
       }),
     );
 
+    const jwtSecretParamName = props.jwtSecretSsmParamName ?? '/vanguard-ops/prod/jwt-secret';
+    const normalizedJwtParamPath = jwtSecretParamName.startsWith('/')
+      ? jwtSecretParamName.slice(1)
+      : jwtSecretParamName;
+    const jwtSecretParamArn = cdk.Stack.of(this).formatArn({
+      service: 'ssm',
+      resource: 'parameter',
+      resourceName: normalizedJwtParamPath,
+    });
+    const kmsKeyResourceArn =
+      props.jwtSecretKmsKey?.keyArn ??
+      cdk.Stack.of(this).formatArn({
+        service: 'kms',
+        resource: 'key',
+        resourceName: '*',
+      });
+    const appImage =
+      props.appImage ??
+      (this.node.tryGetContext('appImage') as string | undefined) ??
+      'aaryashendaware/relief-management:latest';
+
+    // Least-privilege SSM Parameter Store read for production JWT secret (SecureString).
+    this.instanceRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadJwtSecretSsmParameter',
+        actions: ['ssm:GetParameter'],
+        resources: [jwtSecretParamArn],
+      }),
+    );
+
+    // Scoped KMS decryption strictly via SSM Parameter Store for the JWT secret parameter ARN.
+    this.instanceRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DecryptJwtSecretSsmParameter',
+        actions: ['kms:Decrypt'],
+        resources: [kmsKeyResourceArn],
+        conditions: {
+          StringEquals: {
+            'kms:ViaService': `ssm.${cdk.Aws.REGION}.amazonaws.com`,
+            'kms:EncryptionContext:PARAMETER_ARN': jwtSecretParamArn,
+          },
+        },
+      }),
+    );
+
     // EC2 User Data configuration.
     const userData = ec2.UserData.forLinux();
 
     userData.addCommands(
       'set -euo pipefail',
 
-      // Install required packages (Docker, CloudWatch Agent, AWS CLI, Cron, Nginx reverse proxy).
+      // Install required packages (Docker, CloudWatch Agent, Cron, Nginx reverse proxy).
+      // Amazon Linux 2023 provides AWS CLI v2 preinstalled (package name awscli-2, not awscli).
       'dnf update -y',
-      'dnf install -y docker amazon-cloudwatch-agent awscli cronie nginx',
+      'dnf install -y docker amazon-cloudwatch-agent cronie nginx',
+      'command -v aws >/dev/null 2>&1 || dnf install -y awscli-2',
+      'aws --version',
 
       // Configure bounded JSON logging so container logs work with both `docker logs` and CloudWatch Agent.
       'mkdir -p /etc/docker',
@@ -148,6 +206,7 @@ export class Ec2AppHostConstruct extends Construct {
       'usermod -aG docker ec2-user',
 
       // Configure Nginx reverse proxy: public port 80 -> internal container port 127.0.0.1:5000.
+      // Return HTTP 503 JSON instead of 502 Bad Gateway when no upstream container is running yet.
       `cat <<'EOF' > /etc/nginx/nginx.conf`,
       'user nginx;',
       'worker_processes auto;',
@@ -169,6 +228,15 @@ export class Ec2AppHostConstruct extends Construct {
       '        listen [::]:80 default_server;',
       '        server_name _;',
       '',
+      '        error_page 502 =503 /_vanguard_unavailable;',
+      '',
+      '        location = /_vanguard_unavailable {',
+      '            internal;',
+      '            default_type application/json;',
+      '            add_header Retry-After 10 always;',
+      '            return 503 \'{"status":"UNAVAILABLE","message":"Vanguard Ops container is starting or awaiting deployment."}\';',
+      '        }',
+      '',
       '        location / {',
       '            proxy_pass http://127.0.0.1:5000;',
       '            proxy_http_version 1.1;',
@@ -181,7 +249,6 @@ export class Ec2AppHostConstruct extends Construct {
       '}',
       'EOF',
       'nginx -t',
-      'systemctl enable --now nginx',
 
       // Create application and backup directories.
       'mkdir -p /usr/local/lib/docker/cli-plugins',
@@ -191,7 +258,7 @@ export class Ec2AppHostConstruct extends Construct {
       'chmod 700 /opt/vanguard-ops/backups',
       'chmod 700 /opt/vanguard-ops/data',
 
-      // AWS runtime configuration (non-secret metadata only; JWT_SECRET must be injected at runtime).
+      // AWS runtime configuration (non-secret metadata only; production secret is fetched from SSM at runtime).
       `cat <<'EOF' > /opt/vanguard-ops/aws-runtime.env`,
       `VANGUARD_BACKUP_BUCKET=${props.backupBucket.bucketName}`,
       `VANGUARD_LOG_GROUP=${this.appLogGroup.logGroupName}`,
@@ -200,6 +267,107 @@ export class Ec2AppHostConstruct extends Construct {
       'DATA_DIR=/app/data',
       'EOF',
       'chmod 600 /opt/vanguard-ops/aws-runtime.env',
+
+      // First-boot container bootstrap script (fetches SSM SecureString at runtime, starts vanguard-ops, and waits for /api/health).
+      `cat <<'EOF' > /opt/vanguard-ops/bootstrap-container.sh`,
+      '#!/usr/bin/env bash',
+      'set -euo pipefail',
+      'set +x',
+      'umask 077',
+      '',
+      `AWS_REGION="${cdk.Aws.REGION}"`,
+      `JWT_SECRET_SSM_PARAM="${jwtSecretParamName}"`,
+      `TARGET_IMAGE="${appImage}"`,
+      'CONTAINER_NAME="vanguard-ops"',
+      '',
+      'echo "Starting Vanguard Ops container bootstrap..."',
+      '',
+      'if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then',
+      '  echo "WARN: Docker daemon is not ready; deferring container startup."',
+      '  exit 1',
+      'fi',
+      '',
+      'if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then',
+      '  CONTAINER_STATE=$(docker inspect -f "{{.State.Running}}" "$CONTAINER_NAME" 2>/dev/null || true)',
+      '  if [[ "$CONTAINER_STATE" != "true" ]]; then',
+      '    docker start "$CONTAINER_NAME" >/dev/null',
+      '  fi',
+      '  echo "Existing container $CONTAINER_NAME is active."',
+      '  exit 0',
+      'fi',
+      '',
+      'if ! JWT_VAL=$(aws ssm get-parameter \\',
+      '  --region "$AWS_REGION" \\',
+      '  --name "$JWT_SECRET_SSM_PARAM" \\',
+      '  --with-decryption \\',
+      '  --query "Parameter.Value" \\',
+      '  --output text); then',
+      '  echo "WARN: Unable to read SSM parameter $JWT_SECRET_SSM_PARAM yet; deferring container startup until Jenkins Stage 14 or next boot."',
+      '  exit 1',
+      'fi',
+      '',
+      'if [[ -z "$JWT_VAL" || "$JWT_VAL" == "None" ]]; then',
+      '  echo "WARN: SSM parameter $JWT_SECRET_SSM_PARAM returned empty; deferring container startup."',
+      '  exit 1',
+      'fi',
+      '',
+      `printf 'JWT_SECRET=%s\\n' "$JWT_VAL" > /opt/vanguard-ops/app.env`,
+      'chmod 600 /opt/vanguard-ops/app.env',
+      'unset JWT_VAL',
+      '',
+      'if ! docker pull "$TARGET_IMAGE"; then',
+      '  echo "WARN: Unable to pull $TARGET_IMAGE yet; deferring container startup until image is available or Jenkins Stage 14 deploys."',
+      '  exit 1',
+      'fi',
+      '',
+      'docker run -d \\',
+      '  --name "$CONTAINER_NAME" \\',
+      '  --restart unless-stopped \\',
+      '  -p 127.0.0.1:5000:5000 \\',
+      '  --env-file /opt/vanguard-ops/aws-runtime.env \\',
+      '  --env-file /opt/vanguard-ops/app.env \\',
+      '  -v vanguard_relief_data:/app/data \\',
+      '  --read-only \\',
+      '  --tmpfs /tmp \\',
+      '  --security-opt no-new-privileges:true \\',
+      '  --cap-drop ALL \\',
+      '  "$TARGET_IMAGE"',
+      '',
+      'for i in $(seq 1 12); do',
+      '  if curl -fsS http://127.0.0.1:5000/api/health >/dev/null 2>&1; then',
+      '    echo "Vanguard Ops container passed /api/health on 127.0.0.1:5000."',
+      '    exit 0',
+      '  fi',
+      '  sleep 5',
+      'done',
+      '',
+      'echo "WARN: Container started but /api/health did not succeed within 60s."',
+      'docker logs --tail 20 "$CONTAINER_NAME" || true',
+      'exit 1',
+      'EOF',
+      'chmod 700 /opt/vanguard-ops/bootstrap-container.sh',
+      'touch /var/log/vanguard-ops-bootstrap.log',
+      'chmod 640 /var/log/vanguard-ops-bootstrap.log',
+
+      // Ensure subsequent reboots also recover container startup if initial pull/SSM was deferred.
+      `cat <<'EOF' > /etc/systemd/system/vanguard-ops-bootstrap.service`,
+      '[Unit]',
+      'Description=Bootstrap Vanguard Ops Docker Container on First Boot',
+      'After=docker.service network-online.target',
+      'Requires=docker.service',
+      'Wants=network-online.target',
+      'Before=nginx.service',
+      '',
+      '[Service]',
+      'Type=oneshot',
+      'ExecStart=/bin/bash -c "/opt/vanguard-ops/bootstrap-container.sh >> /var/log/vanguard-ops-bootstrap.log 2>&1 || true"',
+      '',
+      '[Install]',
+      'WantedBy=multi-user.target',
+      'EOF',
+      'chmod 0644 /etc/systemd/system/vanguard-ops-bootstrap.service',
+      'systemctl daemon-reload',
+      'systemctl enable vanguard-ops-bootstrap.service',
 
       // SQLite backup script with validation and failure handling.
       `cat <<'EOF' > /opt/vanguard-ops/backup-sqlite.sh`,
@@ -253,6 +421,10 @@ export class Ec2AppHostConstruct extends Construct {
       'EOF',
       'chmod 0644 /etc/cron.d/vanguard-ops-backup',
 
+      // Attempt initial container startup BEFORE starting Nginx so port 80 is ready immediately when healthy.
+      '/opt/vanguard-ops/bootstrap-container.sh >> /var/log/vanguard-ops-bootstrap.log 2>&1 || echo "WARN: Initial container bootstrap deferred; check /var/log/vanguard-ops-bootstrap.log"',
+      'systemctl enable --now nginx',
+
       // Configure and start Amazon CloudWatch Agent for log forwarding and host metrics.
       'mkdir -p /opt/aws/amazon-cloudwatch-agent/etc',
       `cat <<'EOF' > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json`,
@@ -269,6 +441,11 @@ export class Ec2AppHostConstruct extends Construct {
       '            "file_path": "/var/lib/docker/containers/*/*-json.log",',
       `            "log_group_name": "${this.appLogGroup.logGroupName}",`,
       '            "log_stream_name": "{instance_id}/docker-containers"',
+      '          },',
+      '          {',
+      '            "file_path": "/var/log/vanguard-ops-bootstrap.log",',
+      `            "log_group_name": "${this.appLogGroup.logGroupName}",`,
+      '            "log_stream_name": "{instance_id}/bootstrap"',
       '          },',
       '          {',
       '            "file_path": "/var/log/vanguard-ops-backup.log",',
