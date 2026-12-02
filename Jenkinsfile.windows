@@ -1,6 +1,14 @@
 pipeline {
     agent any
 
+    parameters {
+        booleanParam(
+            name: 'DEPLOY_LOCAL_COMPOSE',
+            defaultValue: false,
+            description: 'Run local Docker Compose deployment on port 5000 (disabled by default to keep existing container running)'
+        )
+    }
+
     environment {
     APP_NAME = 'vanguard-ops'
     IMAGE_NAME = 'aaryashendaware/relief-management'
@@ -64,6 +72,9 @@ pipeline {
 
         
         stage('Deploy Application') {
+            when {
+                expression { return params.DEPLOY_LOCAL_COMPOSE == true }
+            }
             steps {
                 withCredentials([string(credentialsId: 'vanguard-ops-jwt-secret', variable: 'JWT_SECRET')]) {
                     bat '@node -e "const q = String.fromCharCode(39); require(\'fs\').writeFileSync(\'.env\', \'NODE_ENV=production\\nJWT_SECRET=\' + q + process.env.JWT_SECRET + q + \'\\n\')"'
