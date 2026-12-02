@@ -7,6 +7,11 @@ pipeline {
             defaultValue: false,
             description: 'Run local Docker Compose deployment on port 5000 (disabled by default to keep existing container running)'
         )
+        booleanParam(
+            name: 'DEPLOY_TO_AWS_EC2',
+            defaultValue: false,
+            description: 'Deploy pushed build-number image to AWS EC2 via Systems Manager (disabled by default; requires manual approval)'
+        )
     }
 
     environment {
@@ -117,6 +122,249 @@ pipeline {
                 }
             }
         }
+
+        stage('Deploy to AWS EC2 (SSM)') {
+            when {
+                beforeInput true
+                expression { return params.DEPLOY_TO_AWS_EC2 == true }
+            }
+            options {
+                timeout(time: 15, unit: 'MINUTES')
+            }
+            input {
+                message 'Approve production deployment to AWS EC2 (i-0821f36428aab1099) via AWS Systems Manager?'
+                ok 'Deploy to EC2'
+            }
+            environment {
+                AWS_REGION = 'ap-south-1'
+                AWS_PROFILE = 'vanguard-ops'
+                EC2_INSTANCE_ID = 'i-0821f36428aab1099'
+                JWT_SECRET_SSM_PARAM = '/vanguard-ops/prod/jwt-secret'
+            }
+            steps {
+                echo "Stage 9: Deploying Container to AWS EC2 via AWS Systems Manager"
+                timeout(time: 7, unit: 'MINUTES') {
+                    writeFile file: '.aws-ssm-deploy.cjs', text: '''
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const NL = String.fromCharCode(10);
+const BS = String.fromCharCode(92);
+
+const region = process.env.AWS_REGION || 'ap-south-1';
+const profile = process.env.AWS_PROFILE || 'vanguard-ops';
+const instanceId = process.env.EC2_INSTANCE_ID || 'i-0821f36428aab1099';
+const jwtParam = process.env.JWT_SECRET_SSM_PARAM || '/vanguard-ops/prod/jwt-secret';
+const imageName = process.env.IMAGE_NAME || 'aaryashendaware/relief-management';
+const buildNumber = process.env.BUILD_NUMBER;
+
+if (!buildNumber) {
+  console.error('ERROR: BUILD_NUMBER environment variable is required.');
+  process.exit(1);
+}
+
+const targetImage = `${imageName}:${buildNumber}`;
+const redactUrls = (text) => String(text || '').replace(new RegExp('https?://' + BS + BS + 'S+', 'gi'), '[REDACTED_URL]');
+
+function runAws(args, { allowFailure = false, timeoutMs = 60000 } = {}) {
+  const fullArgs = [...args, '--profile', profile, '--region', region];
+  try {
+    return execFileSync('aws', fullArgs, {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (err) {
+    const stderr = redactUrls((err.stderr || '').toString().trim());
+    const stdout = redactUrls((err.stdout || '').toString().trim());
+    if (allowFailure) {
+      return { error: true, stderr, stdout, status: err.status ?? 1 };
+    }
+    throw new Error(`AWS CLI failed (aws ${args.slice(0, 2).join(' ')}): ${stderr || stdout || err.message}`);
+  }
+}
+
+try {
+  execFileSync('aws', ['--version'], { stdio: 'ignore', timeout: 15000 });
+} catch (err) {
+  console.error('ERROR: AWS CLI is not available on PATH.');
+  process.exit(1);
+}
+
+console.log(`Verifying AWS SSO identity for profile "${profile}" in ${region}...`);
+try {
+  const identityRaw = runAws(['sts', 'get-caller-identity', '--output', 'json']);
+  const identity = JSON.parse(identityRaw);
+  console.log(`Authenticated AWS Account: ${identity.Account}`);
+} catch (err) {
+  console.error(`ERROR: ${err.message}`);
+  console.error(`Ensure an active SSO session exists (run: aws sso login --profile ${profile}).`);
+  process.exit(1);
+}
+
+const ec2State = runAws([
+  'ec2', 'describe-instances',
+  '--instance-ids', instanceId,
+  '--query', 'Reservations[0].Instances[0].State.Name',
+  '--output', 'text',
+]);
+if (ec2State !== 'running') {
+  console.error(`ERROR: EC2 instance ${instanceId} is in state "${ec2State}" (must be "running").`);
+  process.exit(1);
+}
+
+const ssmPing = runAws([
+  'ssm', 'describe-instance-information',
+  '--filters', `Key=InstanceIds,Values=${instanceId}`,
+  '--query', 'InstanceInformationList[0].PingStatus',
+  '--output', 'text',
+]);
+if (ssmPing !== 'Online') {
+  console.error(`ERROR: EC2 instance ${instanceId} SSM PingStatus is "${ssmPing}" (must be "Online").`);
+  process.exit(1);
+}
+console.log(`EC2 readiness verified for ${instanceId}: EC2=${ec2State}, SSM PingStatus=${ssmPing}.`);
+
+const remoteCommands = [
+  'set -eu',
+  'set +x',
+  'umask 077',
+  `TARGET_IMAGE="${targetImage}"`,
+  'CONTAINER_NAME="vanguard-ops"',
+  'PREV_CONTAINER="vanguard-ops-prev"',
+  'if [ ! -f /opt/vanguard-ops/aws-runtime.env ]; then',
+  '  echo "ERROR: Missing /opt/vanguard-ops/aws-runtime.env on EC2 host." >&2',
+  '  exit 1',
+  'fi',
+  `JWT_VAL=$(aws ssm get-parameter --region "${region}" --name "${jwtParam}" --with-decryption --query "Parameter.Value" --output text)`,
+  'if [ -z "$JWT_VAL" ] || [ "$JWT_VAL" = "None" ]; then',
+  `  echo "ERROR: Empty value returned from SSM parameter ${jwtParam}" >&2`,
+  '  exit 1',
+  'fi',
+  `printf 'JWT_SECRET=%s${BS}n' "$JWT_VAL" > /opt/vanguard-ops/app.env`,
+  'chmod 600 /opt/vanguard-ops/app.env',
+  'unset JWT_VAL',
+  'docker pull "$TARGET_IMAGE"',
+  'rollback_container() {',
+  '  if docker inspect "$PREV_CONTAINER" >/dev/null 2>&1; then',
+  '    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true',
+  '    docker rename "$PREV_CONTAINER" "$CONTAINER_NAME" >/dev/null 2>&1 || true',
+  '    docker start "$CONTAINER_NAME" >/dev/null 2>&1 || true',
+  '    echo "Rolled back to previous container."',
+  '  elif docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then',
+  '    docker start "$CONTAINER_NAME" >/dev/null 2>&1 || true',
+  '    echo "Restored existing container."',
+  '  fi',
+  '}',
+  'if docker inspect "$PREV_CONTAINER" >/dev/null 2>&1; then',
+  '  docker rm -f "$PREV_CONTAINER" >/dev/null',
+  'fi',
+  'if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then',
+  '  if ! docker stop "$CONTAINER_NAME" >/dev/null 2>&1; then',
+  '    echo "ERROR: Failed to stop existing container $CONTAINER_NAME; restoring." >&2',
+  '    rollback_container',
+  '    exit 1',
+  '  fi',
+  '  if ! docker rename "$CONTAINER_NAME" "$PREV_CONTAINER" >/dev/null 2>&1; then',
+  '    echo "ERROR: Failed to rename existing container $CONTAINER_NAME; restoring." >&2',
+  '    rollback_container',
+  '    exit 1',
+  '  fi',
+  'fi',
+  'if ! docker run -d --name "$CONTAINER_NAME" --restart unless-stopped -p 127.0.0.1:5000:5000 --env-file /opt/vanguard-ops/aws-runtime.env --env-file /opt/vanguard-ops/app.env -v vanguard_relief_data:/app/data --read-only --tmpfs /tmp --security-opt no-new-privileges:true --cap-drop ALL "$TARGET_IMAGE"; then',
+  '  echo "ERROR: docker run failed; attempting rollback." >&2',
+  '  rollback_container',
+  '  exit 1',
+  'fi',
+  'for i in $(seq 1 12); do',
+  '  if curl -fsS http://127.0.0.1:5000/api/health >/dev/null && curl -fsS http://127.0.0.1/api/health >/dev/null; then',
+  '    docker rm -f "$PREV_CONTAINER" >/dev/null 2>&1 || true',
+  '    echo "EC2 health check passed via both 127.0.0.1:5000 and Nginx port 80 for $TARGET_IMAGE."',
+  '    exit 0',
+  '  fi',
+  '  sleep 5',
+  'done',
+  'echo "ERROR: EC2 health check failed after 60s; rolling back if previous container exists." >&2',
+  'docker logs --tail 30 "$CONTAINER_NAME" || true',
+  'rollback_container',
+  'exit 1',
+].join(NL);
+
+const paramsFile = path.join(os.tmpdir(), `vanguard-ssm-${buildNumber}-${process.pid}.json`);
+fs.writeFileSync(paramsFile, JSON.stringify({ commands: [remoteCommands] }), 'utf8');
+
+let commandId;
+try {
+  commandId = runAws([
+    'ssm', 'send-command',
+    '--instance-ids', instanceId,
+    '--document-name', 'AWS-RunShellScript',
+    '--timeout-seconds', '300',
+    '--comment', `Vanguard Ops deploy ${buildNumber}`,
+    '--parameters', `file://${paramsFile}`,
+    '--query', 'Command.CommandId',
+    '--output', 'text',
+  ]);
+} finally {
+  try { fs.unlinkSync(paramsFile); } catch {}
+}
+
+console.log(`Sent SSM command ${commandId} for ${targetImage}; waiting for completion...`);
+const deadlineMs = Date.now() + 330 * 1000;
+const nonTerminal = new Set(['Pending', 'InProgress', 'Delayed']);
+let invocation = null;
+
+while (Date.now() < deadlineMs) {
+  const res = runAws([
+    'ssm', 'get-command-invocation',
+    '--command-id', commandId,
+    '--instance-id', instanceId,
+    '--output', 'json',
+  ], { allowFailure: true });
+
+  if (res && res.error) {
+    if (!res.stderr.includes('InvocationDoesNotExist')) {
+      console.error(`ERROR: Failed querying SSM command invocation: ${res.stderr}`);
+      process.exit(1);
+    }
+  } else {
+    invocation = JSON.parse(res);
+    if (!nonTerminal.has(invocation.Status)) {
+      break;
+    }
+  }
+  execFileSync(process.execPath, ['-e', 'setTimeout(() => {}, 5000)']);
+}
+
+if (!invocation || nonTerminal.has(invocation.Status)) {
+  console.error(`ERROR: Timed out waiting for SSM command ${commandId}.`);
+  process.exit(1);
+}
+
+console.log(`SSM Command Status: ${invocation.Status} (ResponseCode: ${invocation.ResponseCode})`);
+if (invocation.StandardOutputContent) {
+  console.log('--- SSM StandardOutput ---');
+  console.log(invocation.StandardOutputContent.trim());
+}
+if (invocation.Status !== 'Success') {
+  if (invocation.StandardErrorContent) {
+    console.error('--- SSM StandardError ---');
+    console.error(invocation.StandardErrorContent.trim());
+  }
+  process.exit(1);
+}
+'''
+                    bat '@node .aws-ssm-deploy.cjs'
+                }
+            }
+            post {
+                always {
+                    bat '@if exist .aws-ssm-deploy.cjs del /f /q .aws-ssm-deploy.cjs'
+                }
+            }
+        }
     
 
     }
@@ -125,6 +373,7 @@ pipeline {
         always {
             bat 'if exist .env del /f /q .env'
             bat 'if exist .docker-hub-tmp rmdir /s /q .docker-hub-tmp'
+            bat 'if exist .aws-ssm-deploy.cjs del /f /q .aws-ssm-deploy.cjs'
         }
         success {
             echo "SUCCESS: Vanguard Ops Build and Deployment Pipeline Completed!"
